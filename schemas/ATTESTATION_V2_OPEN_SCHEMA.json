@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://mekreflect.com/schemas/attestation-v2.schema.json",
   "title": "AttestationV2 Post-Quantum Execution Receipt",
-  "description": "Open JSON Schema for five-digest in-toto/SLSA-L3 execution attestations signed with FIPS 204 ML-DSA-87 and verified offline via reflect-bench verify and mek-attest-verify.",
+  "description": "Open JSON Schema for the in-toto-inspired flat AttestationV2 post-quantum execution receipt signed with NIST FIPS 204 ML-DSA-87 (Module-Lattice-Based Digital Signature Algorithm, Category 5). For wire compatibility with mek-attest-verify v2.0.0, statement._type retains 'https://in-toto.io/Statement/v1' while binding all execution fields flat at the statement root rather than nesting them under subject/predicate.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -17,36 +17,44 @@
   ],
   "properties": {
     "allowed": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "Whether the gateway permitted the attested execution or sealing operation."
     },
     "attested": {
       "type": "boolean",
-      "const": true
+      "const": true,
+      "description": "Must be true to confirm a complete cryptographic attestation envelope was emitted."
     },
     "gate_latency_us": {
       "type": "number",
-      "minimum": 0
+      "minimum": 0,
+      "description": "Optional non-negative signing and gating latency in microseconds reported by the emitting gateway."
     },
     "gateway_version": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 64
+      "maxLength": 64,
+      "description": "Semantic version string of the gateway binary that produced this receipt."
     },
     "schema": {
       "type": "string",
-      "const": "mek.shield.attestation.v2"
+      "const": "mek.shield.attestation.v2",
+      "description": "Fixed outer envelope schema identifier for AttestationV2 receipts."
     },
     "statement_sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex SHA-256 of the domain-separated signing message: b'MEKS_ATTESTATION_V2_FIPS204\\x00' || canonical_json(statement)."
     },
     "violation_code": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 64
+      "maxLength": 64,
+      "description": "Outcome status code emitted by the gateway ('OK' when no policy violation occurred)."
     },
     "signature": {
       "type": "object",
+      "description": "NIST FIPS 204 ML-DSA-87 public verification material, context string, and detached signature hex over the domain-separated canonical statement.",
       "additionalProperties": false,
       "required": [
         "alg",
@@ -58,28 +66,34 @@
       "properties": {
         "alg": {
           "type": "string",
-          "const": "FIPS-204-ML-DSA-87"
+          "const": "FIPS-204-ML-DSA-87",
+          "description": "Fixed cryptographic signature algorithm identifier (NIST FIPS 204 ML-DSA-87)."
         },
         "ctx": {
           "type": "string",
-          "const": "MEK_SHIELD_ATTEST_V2"
+          "const": "MEK_SHIELD_ATTEST_V2",
+          "description": "Fixed 20-byte ASCII FIPS 204 pure ML-DSA context string bound into the signature."
         },
         "mldsa87_pk_hex": {
           "type": "string",
-          "pattern": "^[0-9a-f]{5184}$"
+          "pattern": "^[0-9a-f]{5184}$",
+          "description": "Raw 2,592-byte FIPS 204 ML-DSA-87 public verification key encoded as 5,184 lowercase hex characters."
         },
         "mldsa87_pk_sha256": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256 fingerprint of the decoded 2,592-byte ML-DSA-87 public key."
         },
         "mldsa87_sig_hex": {
           "type": "string",
-          "pattern": "^[0-9a-f]{9254}$"
+          "pattern": "^[0-9a-f]{9254}$",
+          "description": "Raw 4,627-byte FIPS 204 ML-DSA-87 signature encoded as 9,254 lowercase hex characters."
         }
       }
     },
     "statement": {
       "type": "object",
+      "description": "Flat-packed signed statement body serialized with lexicographically sorted keys and compact UTF-8 JSON (separators ',' and ':') before domain-separated hashing and signing.",
       "additionalProperties": false,
       "required": [
         "_type",
@@ -101,18 +115,22 @@
       "properties": {
         "_type": {
           "type": "string",
-          "const": "https://in-toto.io/Statement/v1"
+          "const": "https://in-toto.io/Statement/v1",
+          "description": "in-toto-inspired statement type marker retained for v2.0.0 wire compatibility (statement properties are flat-packed at this object root)."
         },
         "agent_id": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 256
+          "maxLength": 256,
+          "description": "Identifier of the evaluated agent run or benchmark session."
         },
         "build_closure": {
-          "type": "object"
+          "type": "object",
+          "description": "Optional key-value map of dependency or build-environment digests associated with the attested run (may be empty '{}')."
         },
         "clean_room_grader_verdict": {
           "type": "object",
+          "description": "Summary verdict emitted by the independent clean-room grader, cryptographically bound by five_digests.clean_room_grader_sha256.",
           "additionalProperties": false,
           "required": [
             "exit_code",
@@ -122,26 +140,32 @@
           ],
           "properties": {
             "exit_code": {
-              "type": "integer"
+              "type": "integer",
+              "description": "POSIX exit code returned by the clean-room grader (must be 0 when passed is true)."
             },
             "passed": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Boolean pass verdict of the clean-room grader (must agree with exit_code == 0)."
             },
             "tests_run": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "description": "Total number of benchmark cases or tests evaluated in the attested run."
             },
             "transcript_independent": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Whether grading verified physical artifacts independently of agent self-reported transcripts."
             }
           }
         },
         "colossus_gate_sha256": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Legacy wire field name holding the lowercase hex SHA-256 digest of the policy-gate gateway binary that signed the receipt."
         },
         "five_digests": {
           "type": "object",
+          "description": "Five domain-separated SHA-256 digests binding permit, executed artifact (scorecard), test suite, state transition, and clean-room grader verdict.",
           "additionalProperties": false,
           "required": [
             "authorized_permit_sha256",
@@ -153,61 +177,74 @@
           "properties": {
             "authorized_permit_sha256": {
               "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256 digest binding the active policy and authorization permit for the session."
             },
             "clean_room_grader_sha256": {
               "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256 of b'MEKS_GRADER_VERDICT_V2\\x00' || canonical_json(clean_room_grader_verdict)."
             },
             "executed_artifact_sha256": {
               "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256 of the primary verified artifact or benchmark scorecard file bytes (checked against --scorecard by reflect-bench verify)."
             },
             "immutable_test_suite_sha256": {
               "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256 of the pinned benchmark test suite or companion adaptive scorecard."
             },
             "state_transition_sha256": {
               "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256 of b'MEKS_STATE_TRANSITION_V2\\x00' || (pre_state_sha256 + ':' + post_state_sha256)."
             }
           }
         },
         "gateway_version": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 64
+          "maxLength": 64,
+          "description": "Semantic version string of the signing gateway binary bound inside the signed statement."
         },
         "ledger_head_hash": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 head hash of the gateway's append-only hash-chained audit ledger at signing time."
         },
         "ledger_seq": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Monotonic sequence number of this attestation entry in the gateway's audit ledger."
         },
         "policy_sha256": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256 digest of the policy document loaded by the gateway during the run."
         },
         "predicateType": {
           "type": "string",
           "enum": [
             "https://mekreflect.com/attestation/slsa-l3-v2",
             "https://mekreflect.io/attestation/slsa-l3-v2"
-          ]
+          ],
+          "description": "Predicate type URI for AttestationV2 (accepts both canonical mekreflect.com and legacy mekreflect.io URIs emitted by v2.0.0 binaries)."
         },
         "schema": {
           "type": "string",
-          "const": "mek.shield.attestation.statement.v2"
+          "const": "mek.shield.attestation.statement.v2",
+          "description": "Fixed inner statement schema identifier."
         },
         "session_id": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 256
+          "maxLength": 256,
+          "description": "Session identifier scoped to the attested evaluation run."
         },
         "state_bounds": {
           "type": "object",
+          "description": "Pre-execution and post-execution state SHA-256 anchors bound into five_digests.state_transition_sha256.",
           "additionalProperties": false,
           "required": [
             "post_state_sha256",
@@ -216,33 +253,40 @@
           "properties": {
             "post_state_sha256": {
               "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Composite SHA-256 digest representing state after execution."
             },
             "pre_state_sha256": {
               "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Composite SHA-256 digest representing state prior to execution."
             },
             "sql_db_post_sha256": {
               "type": ["string", "null"],
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Optional SHA-256 digest of an attached SQL database after execution, or null if unused."
             },
             "sql_db_pre_sha256": {
               "type": ["string", "null"],
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Optional SHA-256 digest of an attached SQL database prior to execution, or null if unused."
             },
             "workspace_post_sha256": {
               "type": ["string", "null"],
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Optional SHA-256 digest of the workspace directory tree after execution, or null if unused."
             },
             "workspace_pre_sha256": {
               "type": ["string", "null"],
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Optional SHA-256 digest of the workspace directory tree prior to execution, or null if unused."
             }
           }
         },
         "ts_utc": {
           "type": "string",
-          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+          "description": "UTC timestamp (RFC 3339 seconds precision) when the receipt was signed."
         }
       }
     }

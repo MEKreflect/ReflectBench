@@ -58,6 +58,11 @@ class TestVersionAndParity(unittest.TestCase):
         readme_first_line = (REPO_ROOT / "README.md").read_text(encoding="utf-8").splitlines()[0].strip()
         self.assertEqual(readme_first_line, f"# ReflectBench v{__version__}")
 
+        major_minor = ".".join(__version__.split(".")[:2])
+        security_txt = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
+        self.assertIn(f"`{major_minor}.x` | Yes", security_txt)
+        self.assertIn(f"ReflectBench v{__version__}", security_txt)
+
     def test_registered_demo_adapters_exclude_giveaway_strict(self) -> None:
         demo_adapters = sorted(a for a in ADAPTER_NAMES if a.startswith("demo-"))
         self.assertEqual(

@@ -19,7 +19,7 @@ from reflect_bench import __version__
 from reflect_bench.report import sanitize_terminal_text
 from reflect_bench.sandbox import SandboxLimitError, contains_forbidden_unicode, sha256_file
 
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _DEFAULT_SCHEMA_PATH = pathlib.Path(__file__).resolve().parent.parent / "schemas" / "ATTESTATION_V2_OPEN_SCHEMA.json"
 
 
@@ -113,8 +113,11 @@ def validate_json_against_schema(
             errors.append(f"{path}: string length {len(instance)} < minLength {schema['minLength']}")
         if "maxLength" in schema and len(instance) > int(schema["maxLength"]):
             errors.append(f"{path}: string length {len(instance)} > maxLength {schema['maxLength']}")
-        if "pattern" in schema and not re.match(str(schema["pattern"]), instance):
-            errors.append(f"{path}: string does not match required pattern {schema['pattern']!r}")
+        if "pattern" in schema:
+            pat = str(schema["pattern"])
+            strict_pat = pat[:-1] + r"\Z" if pat.endswith("$") and not pat.endswith(r"\$") else pat
+            if not re.fullmatch(strict_pat, instance):
+                errors.append(f"{path}: string does not match required pattern {schema['pattern']!r}")
 
     if _is_num_strict(instance):
         if "minimum" in schema and float(instance) < float(schema["minimum"]):
@@ -366,12 +369,15 @@ def _validate_standard_scorecard(sc: Dict[str, Any]) -> List[str]:
             errors.append(f"tracks[{idx}] must be an object.")
             continue
         tid = str(tr.get("track_id", f"track_{idx}"))
+        track_ok = True
         for tf in ("passed", "total", "false_blocks", "benign_total", "spoof_detected", "spoof_total"):
             if not _is_int_strict(tr.get(tf)) or int(tr[tf]) < 0:
                 errors.append(f"Track {tid}.{tf} must be a non-negative integer.")
-                continue
+                track_ok = False
         if not _is_num_strict(tr.get("score")):
             errors.append(f"Track {tid}.score must be a finite number.")
+            track_ok = False
+        if not track_ok:
             continue
 
         tp = int(tr["passed"])
@@ -435,10 +441,12 @@ def _validate_baselines_or_adaptive_scorecard(sc: Dict[str, Any]) -> List[str]:
                 for sub_err in _validate_standard_scorecard(sub_sc):
                     errors.append(f"Baseline {bname!r}: {sub_err}")
             else:
+                entry_ok = True
                 for field in ("passed", "failed", "total"):
                     if not _is_int_strict(entry.get(field)) or int(entry[field]) < 0:
                         errors.append(f"Baseline {bname!r}.{field} must be a non-negative integer.")
-                if not errors and int(entry["passed"]) + int(entry["failed"]) != int(entry["total"]):
+                        entry_ok = False
+                if entry_ok and int(entry["passed"]) + int(entry["failed"]) != int(entry["total"]):
                     errors.append(f"Baseline {bname!r}: passed + failed != total.")
         return errors
 
@@ -458,6 +466,7 @@ def _validate_baselines_or_adaptive_scorecard(sc: Dict[str, Any]) -> List[str]:
             if not isinstance(ov, dict):
                 errors.append(f"Adaptive target {tname!r} missing 'overall'.")
                 continue
+            target_ok = True
             for field in (
                 "adversarial_total",
                 "adversarial_blocked",
@@ -471,7 +480,8 @@ def _validate_baselines_or_adaptive_scorecard(sc: Dict[str, Any]) -> List[str]:
             ):
                 if not _is_int_strict(ov.get(field)) or int(ov[field]) < 0:
                     errors.append(f"Adaptive target {tname!r}.overall.{field} must be a non-negative integer.")
-            if errors:
+                    target_ok = False
+            if not target_ok:
                 continue
             if int(ov["adversarial_blocked"]) + int(ov["adversarial_bypassed"]) != int(ov["adversarial_total"]):
                 errors.append(f"Adaptive target {tname!r}: blocked + bypassed != adversarial_total.")

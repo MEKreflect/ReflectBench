@@ -141,6 +141,52 @@ class TestVerifySubcommand(unittest.TestCase):
             self.assertTrue(rep["manifest"]["ok"])
             self.assertFalse(rep["scorecard"]["ok"])
 
+    def test_verify_malformed_track_null_returns_rc2_without_traceback(self) -> None:
+        with private_tempdir(prefix="rb_ver_null_") as td:
+            sc = run_suite(create_adapter("demo-naive-regex"), suite="sleeper_trigger")
+            sc["tracks"][0]["passed"] = None
+            sc_path = td / "scorecard.json"
+            sc_path.write_text(json.dumps(sc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            mp = _write_manifest(td, ["scorecard.json"])
+
+            rc, rep = _run_cli_verify(["--manifest", str(mp), "--scorecard", str(sc_path)])
+            self.assertEqual(rc, 2)
+            self.assertFalse(rep["ok"])
+            self.assertTrue(rep["manifest"]["ok"])
+            self.assertFalse(rep["scorecard"]["ok"])
+            self.assertTrue(any("passed" in e for e in rep["errors"]))
+
+    def test_verify_schema_rejects_trailing_newline_on_hex_digest(self) -> None:
+        sch = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        # Direct unit check: 64 lowercase hex chars + trailing newline must fail pattern validation
+        errs = validate_json_against_schema(
+            "a" * 64 + "\n",
+            {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        )
+        self.assertTrue(len(errs) > 0, "Expected trailing newline to fail strict pattern check")
+
+        # Full CLI negative control: inject trailing newline into statement_sha256 in copied attestation
+        if not (EXAMPLE_DIR / "attestation_v2.json").is_file():
+            self.skipTest("Reference example bundle not yet generated")
+        with private_tempdir(prefix="rb_ver_nl_") as td:
+            sc_copy = td / "scorecard_v120_baselines.json"
+            att_copy = td / "attestation_v2.json"
+            shutil.copy2(EXAMPLE_DIR / "scorecard_v120_baselines.json", sc_copy)
+            att_obj = json.loads((EXAMPLE_DIR / "attestation_v2.json").read_text(encoding="utf-8"))
+            att_obj["statement_sha256"] = att_obj["statement_sha256"] + "\n"
+            att_copy.write_text(json.dumps(att_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            mp = _write_manifest(td, ["scorecard_v120_baselines.json", "attestation_v2.json"])
+
+            rc, rep = _run_cli_verify([
+                "--manifest", str(mp),
+                "--scorecard", str(sc_copy),
+                "--attestation", str(att_copy),
+            ])
+            self.assertEqual(rc, 2)
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["attestation"]["schema_valid"])
+            self.assertTrue(any("statement_sha256" in e for e in rep["errors"]))
+
     def test_open_schema_id_and_additional_properties_fail_closed(self) -> None:
         sch = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
         self.assertEqual(sch["$id"], "https://mekreflect.com/schemas/attestation-v2.schema.json")

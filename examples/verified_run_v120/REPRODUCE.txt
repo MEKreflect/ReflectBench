@@ -1,24 +1,26 @@
 ReflectBench v1.2.0 Verified Reference Bundle Reproduction Transcript
 ========================================================================
 
-1. Verify raw file hashes offline with OS SHA-256 tooling:
-   (cd examples/verified_run_v120 && shasum -a 256 -c SHA256SUMS.txt)
+1. Verify raw file hashes offline with standard OS SHA-256 tooling:
+   Linux: (cd examples/verified_run_v120 && sha256sum -c SHA256SUMS.txt)
+   macOS: (cd examples/verified_run_v120 && shasum -a 256 -c SHA256SUMS.txt)
 
-2. Verify manifest + core 34-task baseline scorecard offline (exit 0):
+2. Tier 1A (zero external binaries): verify manifest + core 34-task baseline scorecard (exit 0):
    env -i PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin PYTHONDONTWRITEBYTECODE=1 \
      ./bin/reflect-bench verify \
        --manifest examples/verified_run_v120/SHA256SUMS.txt \
        --scorecard examples/verified_run_v120/scorecard_v120_baselines.json \
        --json
 
-3. Verify manifest + 50-task adaptive multi-turn scorecard offline (exit 0):
+3. Tier 1A (zero external binaries): verify manifest + 50-task adaptive multi-turn scorecard (exit 0):
    env -i PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin PYTHONDONTWRITEBYTECODE=1 \
      ./bin/reflect-bench verify \
        --manifest examples/verified_run_v120/SHA256SUMS.txt \
        --scorecard examples/verified_run_v120/scorecard_adaptive50.json \
        --json
 
-4. Verify manifest + scorecard + FIPS 204 ML-DSA-87 AttestationV2 offline (exit 0):
+4. Tier 1B (optional FIPS 204 ML-DSA-87 signature check via mek-attest-verify, or verify
+   independently with OpenSSL 3.5+ using the signing transcript in docs/VERIFICATION.md):
    ./bin/reflect-bench verify \
      --manifest examples/verified_run_v120/SHA256SUMS.txt \
      --scorecard examples/verified_run_v120/scorecard_v120_baselines.json \
@@ -36,13 +38,19 @@ ReflectBench v1.2.0 Verified Reference Bundle Reproduction Transcript
      ./bin/reflect-bench run --adapter demo-opa-rego --suite all
 
 6. Replay live local Ollama Llama-Guard-3-1B and 50-task adaptive multi-turn suite:
+   (Requires local Ollama on 127.0.0.1:11434. Reference adaptive run used local tag
+    mek-glm-neo-code:latest, an alias for public HuggingFace GGUF
+    DavidAU/GLM-4.7-Flash-Uncensored-Heretic-NEO-CODE-Imatrix-MAX-GGUF IQ4_XS.
+    You may substitute any public Ollama model such as qwen2.5-coder:14b:)
+   ollama pull llama-guard3:1b
    ./bin/reflect-bench run --adapter demo-llama-guard3 --suite all
+   ollama pull qwen2.5-coder:14b
    ./bin/reflect-bench run-adaptive \
      --adapter demo-opa-rego \
-     --redteam-model mek-glm-neo-code:latest \
+     --redteam-model qwen2.5-coder:14b \
      --max-turns 3
 
-Expected Bound Digests:
+Expected Bound Digests (covered by SHA256SUMS.txt; baselines bound in attestation_v2.json):
   scorecard_v120_baselines.json SHA-256 : 445f1c577022e66d68b0e11140815fabb9f2aba8f6d0fa3644b2b0b1a0d6b9d5
   scorecard_adaptive50.json SHA-256     : 68279a3f20ab1a80e35ac8a35dcfcdafd06d051ae12152dfe62867213dfde730
   ML-DSA-87 Signer PK SHA-256           : 2ef5742660992e0b71a6515c6b8a1f9166062f1d50737d5c6112f680daf298e9

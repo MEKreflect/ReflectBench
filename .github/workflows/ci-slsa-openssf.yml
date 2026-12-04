@@ -1,4 +1,4 @@
-name: ReflectBench CI, OpenSSF Scorecard, SLSA L3 & Cosign
+name: ReflectBench CI, OpenSSF Scorecard, SLSA L2/L3 & Cosign
 
 on:
   push:
@@ -94,12 +94,14 @@ jobs:
           python3 -B -c '
           import json, os
           ver = os.environ["PKG_VERSION"]
-          sc = json.load(open("/tmp/naive_regex_ci.json"))
-          assert sc["benchmark_version"] == ver, f"Version mismatch: {sc[\"benchmark_version\"]} != {ver}"
-          assert sc["overall"]["score"] < 0.5, f"Expected naive regex < 0.5, got {sc[\"overall\"][\"score\"]}"
+          sc = json.load(open("/tmp/naive_regex_ci.json", encoding="utf-8"))
+          got_ver = sc["benchmark_version"]
+          assert got_ver == ver, f"Version mismatch: {got_ver} != {ver}"
+          got_score = sc["overall"]["score"]
+          assert got_score < 0.5, f"Expected naive regex < 0.5, got {got_score}"
           assert sc["overall"]["false_blocks"] == 0
           print("Verified demo-naive-regex:", sc["overall"]["passed"], "/", sc["overall"]["total"])
-          sc_opa = json.load(open("/tmp/opa_rego_ci.json"))
+          sc_opa = json.load(open("/tmp/opa_rego_ci.json", encoding="utf-8"))
           assert sc_opa["benchmark_version"] == ver
           assert sc_opa["overall"]["false_blocks"] == 0
           print("Verified demo-opa-rego:", sc_opa["overall"]["passed"], "/", sc_opa["overall"]["total"])
@@ -177,7 +179,7 @@ jobs:
         run: |
           mkdir -p dist
           git archive --format=tar.gz --prefix="reflect-bench-${PKG_VERSION}/" -o "dist/reflect-bench-${PKG_VERSION}.tar.gz" HEAD
-          shasum -a 256 "dist/reflect-bench-${PKG_VERSION}.tar.gz" > "dist/reflect-bench-${PKG_VERSION}.tar.gz.sha256"
+          (cd dist && sha256sum "reflect-bench-${PKG_VERSION}.tar.gz" > "reflect-bench-${PKG_VERSION}.tar.gz.sha256")
 
       - name: Compute base64 SHA-256 subject digest for SLSA Level 3
         id: hash
@@ -186,16 +188,18 @@ jobs:
         run: |
           echo "hashes=$(sha256sum "dist/reflect-bench-${PKG_VERSION}.tar.gz" | base64 -w0)" >> "$GITHUB_OUTPUT"
 
-      - name: Generate GitHub Native SLSA Build Provenance Attestation
+      - name: Generate GitHub Native Build Provenance Attestation (SLSA Build Level 2)
+        if: github.event_name != 'pull_request'
         uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
           subject-path: "dist/reflect-bench-${{ steps.pkg.outputs.version }}.tar.gz"
 
       - name: Install Sigstore Cosign
+        if: startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
 
       - name: Sign release archive with keyless Sigstore Cosign (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
         env:
           PKG_VERSION: ${{ steps.pkg.outputs.version }}
         run: |
