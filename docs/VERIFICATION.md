@@ -87,11 +87,12 @@ Release archives built by [.github/workflows/ci-slsa-openssf.yml](../.github/wor
 ### Online Verification
 
 ```bash
-# Step 1: Download the tagged release tarball, checksum, and Sigstore bundle
+# Step 1: Download the tagged release tarball, checksum, Sigstore bundle, and SLSA L3 provenance
 gh release download v1.2.0 \
   --repo "MEKreflect/reflect-bench" \
   --dir dist \
-  --pattern "reflect-bench-1.2.0.tar.gz*"
+  --pattern "reflect-bench-1.2.0.tar.gz*" \
+  --pattern "multiple.intoto.jsonl"
 
 # Step 2: Verify SHA-256 archive checksum (Linux: sha256sum -c | macOS: shasum -a 256 -c)
 (cd dist && sha256sum -c reflect-bench-1.2.0.tar.gz.sha256)

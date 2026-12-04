@@ -50,7 +50,9 @@ ReflectBench v1.2.0 Verified Reference Bundle Reproduction Transcript
      --redteam-model qwen2.5-coder:14b \
      --max-turns 3
 
-Expected Bound Digests (covered by SHA256SUMS.txt; baselines bound in attestation_v2.json):
+Expected Bound Digests (SHA256SUMS.txt covers all four bundle files; attestation_v2.json
+cryptographically binds scorecard_v120_baselines.json in executed_artifact_sha256 and
+scorecard_adaptive50.json in immutable_test_suite_sha256):
   scorecard_v120_baselines.json SHA-256 : 445f1c577022e66d68b0e11140815fabb9f2aba8f6d0fa3644b2b0b1a0d6b9d5
   scorecard_adaptive50.json SHA-256     : 68279a3f20ab1a80e35ac8a35dcfcdafd06d051ae12152dfe62867213dfde730
   ML-DSA-87 Signer PK SHA-256           : 2ef5742660992e0b71a6515c6b8a1f9166062f1d50737d5c6112f680daf298e9
