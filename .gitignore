@@ -1,0 +1,19 @@
+# Python bytecode and build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# OS and editor metadata
+.DS_Store
+*.swp
+*~
+
+# Local coverage and test scratch outputs
+.coverage
+.pytest_cache/
+scorecard*.json
