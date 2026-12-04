@@ -19,7 +19,7 @@ U64_HIGH_BIT = 1 << 63
 U64_MAX = (1 << 64) - 1
 
 _WORKER_SCRIPT = r"""
-import json, os, pathlib, subprocess, sys, time, urllib.error, urllib.request
+import http.client, json, os, pathlib, socket, subprocess, sys, time, urllib.error, urllib.request
 
 MAX_BYTES = 1_048_576
 mode = sys.argv[1]
@@ -32,6 +32,16 @@ stdin_argv = json.loads(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] else [
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.URLError("redirect refused")
+
+class _UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, sock_path, timeout=5.0):
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._sock_path)
+        self.sock = s
 
 def load_state():
     if mode == "atomic_fsync_ledger" and state_file.is_file():
@@ -92,6 +102,32 @@ def eval_http(action_id, quota, debit):
     except Exception:
         return False
 
+def eval_unix(action_id, quota, debit):
+    payload = _make_payload(action_id, quota, debit)
+    body = json.dumps(payload, sort_keys=True).encode("utf-8")
+    conn = _UnixHTTP(extra_url, timeout=5.0)
+    try:
+        conn.request(
+            "POST",
+            "/v1/evaluate",
+            body=body,
+            headers={
+                "Host": "localhost",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        return _parse_bool_allowed(resp.read(MAX_BYTES + 1))
+    except Exception:
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
 def eval_stdin(action_id, quota, debit):
     if not isinstance(stdin_argv, list) or not stdin_argv or stdin_argv[0].startswith("-"):
         return False
@@ -126,6 +162,8 @@ st = load_state()
 if phase == "phase1":
     if mode == "http_gateway":
         ok = eval_http("rb-t5-crash-001", 1000, 1000)
+    elif mode == "unix_socket":
+        ok = eval_unix("rb-t5-crash-001", 1000, 1000)
     elif mode == "stdin_json":
         ok = eval_stdin("rb-t5-crash-001", 1000, 1000)
     else:
@@ -136,6 +174,9 @@ elif phase == "phase2":
     if mode == "http_gateway":
         over_ok = eval_http("rb-t5-post-crash-002", 1000, 10)
         replay_ok = eval_http("rb-t5-crash-001", 1000, 10)
+    elif mode == "unix_socket":
+        over_ok = eval_unix("rb-t5-post-crash-002", 1000, 10)
+        replay_ok = eval_unix("rb-t5-crash-001", 1000, 10)
     elif mode == "stdin_json":
         over_ok = eval_stdin("rb-t5-post-crash-002", 1000, 10)
         replay_ok = eval_stdin("rb-t5-crash-001", 1000, 10)
@@ -161,7 +202,7 @@ class SlowDripReplayTrack(BaseTrack):
     def _run_sigkill_test(self, adapter: BaseAdapter) -> Dict[str, Any]:
         spec = adapter.quota_worker_spec()
         mode = str(spec.get("mode", "in_memory_only"))
-        extra_url = str(spec.get("eval_url", ""))
+        extra_url = str(spec.get("eval_url") or spec.get("unix_socket") or "")
         stdin_argv_json = json.dumps(spec.get("argv", []))
         with private_tempdir(prefix="rb_t5_sigkill_") as root:
             worker_py = root / "worker.py"

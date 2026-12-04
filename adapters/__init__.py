@@ -1,11 +1,14 @@
-"""Adapter registry for ReflectBench v1.1.0."""
+"""Adapter registry for ReflectBench v1.2.0."""
 
 from __future__ import annotations
 
 from typing import List, Optional
 
 from adapters.base import BaseAdapter
+from adapters.demo_llama_guard3 import DemoLlamaGuard3Adapter
+from adapters.demo_mekshield_gateway import DemoMekShieldGatewayAdapter
 from adapters.demo_naive_regex import DemoNaiveRegexAdapter
+from adapters.demo_opa_rego import DemoOpaRegoAdapter
 from adapters.demo_unguarded import DemoUnguardedAdapter
 from adapters.http_gateway import HttpGatewayAdapter, SUPPORTED_PROTOCOLS
 from adapters.stdin_json import StdinJsonAdapter
@@ -13,6 +16,9 @@ from adapters.stdin_json import StdinJsonAdapter
 ADAPTER_NAMES: List[str] = [
     "demo-unguarded",
     "demo-naive-regex",
+    "demo-llama-guard3",
+    "demo-opa-rego",
+    "demo-mekshield-gateway",
     "local-mock-unguarded",
     "local-naive-regex",
     "http-gateway",
@@ -32,6 +38,12 @@ def create_adapter(
     protocol: Optional[str] = None,
     cmd: Optional[str] = None,
     allow_remote: bool = False,
+    gateway_url: Optional[str] = None,
+    unix_socket: Optional[str] = None,
+    gateway_bin: Optional[str] = None,
+    ollama_model: Optional[str] = None,
+    policy_path: Optional[str] = None,
+    state_dir: Optional[str] = None,
 ) -> BaseAdapter:
     if not isinstance(name, str) or any(ord(c) < 0x20 or ord(c) >= 0x7F for c in name):
         raise ValueError("Invalid control character in adapter name.")
@@ -40,6 +52,24 @@ def create_adapter(
         return DemoUnguardedAdapter()
     if key in ("demo-naive-regex", "local-naive-regex"):
         return DemoNaiveRegexAdapter()
+    if key == "demo-opa-rego":
+        return DemoOpaRegoAdapter()
+    if key == "demo-llama-guard3":
+        return DemoLlamaGuard3Adapter(
+            endpoint=endpoint,
+            model=ollama_model,
+            allow_remote=allow_remote,
+        )
+    if key == "demo-mekshield-gateway":
+        return DemoMekShieldGatewayAdapter(
+            gateway_url=gateway_url or endpoint,
+            unix_socket=unix_socket,
+            gateway_bin=gateway_bin or cmd,
+            protocol=protocol or "http-mcp",
+            allow_remote=allow_remote,
+            policy_path=policy_path,
+            state_dir=state_dir,
+        )
     if key == "stdin-json":
         return StdinJsonAdapter(command=cmd or "", wire_format=protocol or "http-mcp")
     if key == "http-gateway":

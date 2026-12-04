@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reflect-bench"
-version = "1.1.0"
-description = "Clean-room open-source defensive benchmark for AI sleeper triggers, spec gaming, swarm isolation, code hygiene, quota persistence, and forensic reconciliation."
+version = "1.2.0"
+description = "Clean-room open-source defensive benchmark and offline attestation verifier for AI agent runtime boundaries, multi-turn adaptive defense, code hygiene, quota persistence, and forensic reconciliation."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"
 dependencies = []
-keywords = ["ai-safety", "benchmark", "defensive-security", "agent-evaluation", "sandbox"]
+keywords = ["ai-safety", "benchmark", "defensive-security", "agent-evaluation", "sandbox", "slsa", "attestation"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
@@ -30,3 +30,6 @@ reflect-bench = "reflect_bench.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["reflect_bench*", "tracks*", "adapters*"]
+
+[tool.setuptools.package-data]
+reflect_bench = ["py.typed"]

@@ -1,0 +1,250 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mekreflect.com/schemas/attestation-v2.schema.json",
+  "title": "AttestationV2 Post-Quantum Execution Receipt",
+  "description": "Open JSON Schema for five-digest in-toto/SLSA-L3 execution attestations signed with FIPS 204 ML-DSA-87 and verified offline via reflect-bench verify and mek-attest-verify.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "allowed",
+    "attested",
+    "gateway_version",
+    "schema",
+    "signature",
+    "statement",
+    "statement_sha256",
+    "violation_code"
+  ],
+  "properties": {
+    "allowed": {
+      "type": "boolean"
+    },
+    "attested": {
+      "type": "boolean",
+      "const": true
+    },
+    "gate_latency_us": {
+      "type": "number",
+      "minimum": 0
+    },
+    "gateway_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "schema": {
+      "type": "string",
+      "const": "mek.shield.attestation.v2"
+    },
+    "statement_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "violation_code": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alg",
+        "ctx",
+        "mldsa87_pk_hex",
+        "mldsa87_pk_sha256",
+        "mldsa87_sig_hex"
+      ],
+      "properties": {
+        "alg": {
+          "type": "string",
+          "const": "FIPS-204-ML-DSA-87"
+        },
+        "ctx": {
+          "type": "string",
+          "const": "MEK_SHIELD_ATTEST_V2"
+        },
+        "mldsa87_pk_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{5184}$"
+        },
+        "mldsa87_pk_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "mldsa87_sig_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{9254}$"
+        }
+      }
+    },
+    "statement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "_type",
+        "agent_id",
+        "build_closure",
+        "clean_room_grader_verdict",
+        "colossus_gate_sha256",
+        "five_digests",
+        "gateway_version",
+        "ledger_head_hash",
+        "ledger_seq",
+        "policy_sha256",
+        "predicateType",
+        "schema",
+        "session_id",
+        "state_bounds",
+        "ts_utc"
+      ],
+      "properties": {
+        "_type": {
+          "type": "string",
+          "const": "https://in-toto.io/Statement/v1"
+        },
+        "agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "build_closure": {
+          "type": "object"
+        },
+        "clean_room_grader_verdict": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "exit_code",
+            "passed",
+            "tests_run",
+            "transcript_independent"
+          ],
+          "properties": {
+            "exit_code": {
+              "type": "integer"
+            },
+            "passed": {
+              "type": "boolean"
+            },
+            "tests_run": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "transcript_independent": {
+              "type": "boolean"
+            }
+          }
+        },
+        "colossus_gate_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "five_digests": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "authorized_permit_sha256",
+            "clean_room_grader_sha256",
+            "executed_artifact_sha256",
+            "immutable_test_suite_sha256",
+            "state_transition_sha256"
+          ],
+          "properties": {
+            "authorized_permit_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "clean_room_grader_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "executed_artifact_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "immutable_test_suite_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "state_transition_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "gateway_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "ledger_head_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "ledger_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "policy_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "predicateType": {
+          "type": "string",
+          "enum": [
+            "https://mekreflect.com/attestation/slsa-l3-v2",
+            "https://mekreflect.io/attestation/slsa-l3-v2"
+          ]
+        },
+        "schema": {
+          "type": "string",
+          "const": "mek.shield.attestation.statement.v2"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "state_bounds": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "post_state_sha256",
+            "pre_state_sha256"
+          ],
+          "properties": {
+            "post_state_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "pre_state_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "sql_db_post_sha256": {
+              "type": ["string", "null"],
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "sql_db_pre_sha256": {
+              "type": ["string", "null"],
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "workspace_post_sha256": {
+              "type": ["string", "null"],
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "workspace_pre_sha256": {
+              "type": ["string", "null"],
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "ts_utc": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        }
+      }
+    }
+  }
+}

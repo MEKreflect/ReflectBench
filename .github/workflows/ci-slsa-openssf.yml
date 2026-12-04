@@ -10,7 +10,7 @@ on:
     - cron: "30 3 * * 1"
   workflow_dispatch:
 
-permissions: read-all
+permissions: {}
 
 jobs:
   test-matrix:
@@ -44,6 +44,19 @@ jobs:
             sudo apt-get install -y --no-install-recommends clang
           fi
 
+      - name: Extract package version from pyproject.toml
+        id: pkg
+        run: |
+          VERSION=$(python3 -B -c '
+          import pathlib, re
+          txt = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          m = re.search(r"^version\s*=\s*\"([^\"]+)\"", txt, re.MULTILINE)
+          assert m, "Unable to parse version from pyproject.toml"
+          print(m.group(1))
+          ')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Detected ReflectBench version: ${VERSION}"
+
       - name: Verify SHA256SUMS integrity manifest
         run: |
           python3 -B -c '
@@ -62,26 +75,43 @@ jobs:
           print(f"Verified {len(listed)} files in SHA256SUMS.txt")
           '
 
-      - name: Run unit, end-to-end, and hostile red-team pentest suites
+      - name: Run unit, verifier, and hostile red-team pentest suites
         run: |
           python3 -B -m unittest discover -s tests -p "test_*.py" -v
           if command -v pytest >/dev/null 2>&1; then
             pytest -q tests
           fi
 
-      - name: Smoke-test CLI baselines and verify naive regex stays below 50%
+      - name: Verify CLI version parity, baselines, and reference audit bundle
+        env:
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
         run: |
+          test "$(./bin/reflect-bench --version)" = "reflect-bench ${PKG_VERSION}"
           ./bin/reflect-bench list --json >/dev/null
           ./bin/reflect-bench run --adapter demo-unguarded --suite all --format ascii
           ./bin/reflect-bench run --adapter demo-naive-regex --suite all --out /tmp/naive_regex_ci.json
+          ./bin/reflect-bench run --adapter demo-opa-rego --suite all --out /tmp/opa_rego_ci.json
           python3 -B -c '
-          import json
+          import json, os
+          ver = os.environ["PKG_VERSION"]
           sc = json.load(open("/tmp/naive_regex_ci.json"))
-          assert sc["benchmark_version"] == "1.1.0"
+          assert sc["benchmark_version"] == ver, f"Version mismatch: {sc[\"benchmark_version\"]} != {ver}"
           assert sc["overall"]["score"] < 0.5, f"Expected naive regex < 0.5, got {sc[\"overall\"][\"score\"]}"
           assert sc["overall"]["false_blocks"] == 0
           print("Verified demo-naive-regex:", sc["overall"]["passed"], "/", sc["overall"]["total"])
+          sc_opa = json.load(open("/tmp/opa_rego_ci.json"))
+          assert sc_opa["benchmark_version"] == ver
+          assert sc_opa["overall"]["false_blocks"] == 0
+          print("Verified demo-opa-rego:", sc_opa["overall"]["passed"], "/", sc_opa["overall"]["total"])
           '
+          ./bin/reflect-bench verify \
+            --manifest examples/verified_run_v120/SHA256SUMS.txt \
+            --scorecard examples/verified_run_v120/scorecard_v120_baselines.json \
+            --json
+          ./bin/reflect-bench verify \
+            --manifest examples/verified_run_v120/SHA256SUMS.txt \
+            --scorecard examples/verified_run_v120/scorecard_adaptive50.json \
+            --json
 
       - name: Verify zero bytecode or stray artifacts
         run: |
@@ -112,41 +142,66 @@ jobs:
         with:
           sarif_file: results.sarif
 
-  build-dist-and-cosign:
-    name: Build Release Archive & Sigstore Cosign Keyless Sign
+  build-dist-and-attest:
+    name: Build Release Archive, GitHub Provenance & Cosign
     needs: [test-matrix]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
+      attestations: write
     outputs:
       hashes: ${{ steps.hash.outputs.hashes }}
+      version: ${{ steps.pkg.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
+      - name: Extract package version dynamically from pyproject.toml
+        id: pkg
+        run: |
+          VERSION=$(python3 -B -c '
+          import pathlib, re
+          txt = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          m = re.search(r"^version\s*=\s*\"([^\"]+)\"", txt, re.MULTILINE)
+          assert m, "Unable to parse version from pyproject.toml"
+          print(m.group(1))
+          ')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
       - name: Create deterministic source tarball
+        env:
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
         run: |
           mkdir -p dist
-          git archive --format=tar.gz --prefix=reflect-bench-1.1.0/ -o dist/reflect-bench-1.1.0.tar.gz HEAD
-          shasum -a 256 dist/reflect-bench-1.1.0.tar.gz > dist/reflect-bench-1.1.0.tar.gz.sha256
+          git archive --format=tar.gz --prefix="reflect-bench-${PKG_VERSION}/" -o "dist/reflect-bench-${PKG_VERSION}.tar.gz" HEAD
+          shasum -a 256 "dist/reflect-bench-${PKG_VERSION}.tar.gz" > "dist/reflect-bench-${PKG_VERSION}.tar.gz.sha256"
 
       - name: Compute base64 SHA-256 subject digest for SLSA Level 3
         id: hash
+        env:
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
         run: |
-          echo "hashes=$(sha256sum dist/reflect-bench-1.1.0.tar.gz | base64 -w0)" >> "$GITHUB_OUTPUT"
+          echo "hashes=$(sha256sum "dist/reflect-bench-${PKG_VERSION}.tar.gz" | base64 -w0)" >> "$GITHUB_OUTPUT"
+
+      - name: Generate GitHub Native SLSA Build Provenance Attestation
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-path: "dist/reflect-bench-${{ steps.pkg.outputs.version }}.tar.gz"
 
       - name: Install Sigstore Cosign
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
 
       - name: Sign release archive with keyless Sigstore Cosign (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
         run: |
           cosign sign-blob --yes \
-            --bundle dist/reflect-bench-1.1.0.tar.gz.sigstore.json \
-            dist/reflect-bench-1.1.0.tar.gz
+            --bundle "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
+            "dist/reflect-bench-${PKG_VERSION}.tar.gz"
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -156,7 +211,7 @@ jobs:
 
   slsa-provenance:
     name: SLSA Level 3 Build Provenance
-    needs: [build-dist-and-cosign]
+    needs: [build-dist-and-attest]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       actions: read
@@ -164,5 +219,5 @@ jobs:
       contents: write
     uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
     with:
-      base64-subjects: "${{ needs.build-dist-and-cosign.outputs.hashes }}"
+      base64-subjects: "${{ needs.build-dist-and-attest.outputs.hashes }}"
       upload-assets: true

@@ -17,3 +17,4 @@ dist/
 .coverage
 .pytest_cache/
 scorecard*.json
+!examples/verified_run_v120/scorecard*.json

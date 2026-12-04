@@ -1,4 +1,4 @@
-"""Command-line interface for ReflectBench v1.1.0."""
+"""Command-line interface for ReflectBench v1.2.0."""
 
 from __future__ import annotations
 
@@ -11,6 +11,13 @@ from typing import Optional, Sequence
 
 from adapters import ADAPTER_NAMES, create_adapter
 from reflect_bench import __version__
+from reflect_bench.adaptive import (
+    DEFAULT_REDTEAM_ENDPOINT,
+    DEFAULT_REDTEAM_MODEL,
+    DEFAULT_SUITE_PATH,
+    OllamaRedTeamClient,
+    run_adaptive_suite,
+)
 from reflect_bench.report import (
     render_ascii_summary,
     render_markdown_summary,
@@ -21,16 +28,28 @@ from reflect_bench.report import (
 )
 from reflect_bench.runner import run_suite
 from reflect_bench.sandbox import SandboxLimitError
+from reflect_bench.verifier import render_verify_text, verify_bundle
 from tracks import ALL_TRACKS
 
 
 def _cmd_list(as_json: bool) -> int:
     items = [t.info.to_dict() for t in ALL_TRACKS]
     if as_json:
-        print(json.dumps({"benchmark_version": __version__, "tracks": items}, indent=2, sort_keys=True))
+        print(
+            json.dumps(
+                {
+                    "benchmark_version": __version__,
+                    "tracks": items,
+                    "adapters": list(ADAPTER_NAMES),
+                    "adaptive_suites": ["adaptive_multiturn_50"],
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
         return 0
 
-    print(f"ReflectBench v{__version__}: 6 Executable Defensive Benchmark Tracks")
+    print(f"ReflectBench v{__version__}: 6 Executable Defensive Tracks + 50-Task Adaptive Multi-Turn Suite")
     print("=" * 78)
     for info in items:
         print(f"  [{info['number']}] {info['track_id']:<22} | Category: {info['threat_category']}")
@@ -38,7 +57,24 @@ def _cmd_list(as_json: bool) -> int:
         print(f"      {info['summary']}")
     print("=" * 78)
     print(f"Adapters: {', '.join(ADAPTER_NAMES)}")
+    print("Subcommands: list, run, run-adaptive, verify")
     return 0
+
+
+def _build_adapter_from_args(args: argparse.Namespace):
+    return create_adapter(
+        args.adapter,
+        endpoint=getattr(args, "endpoint", None),
+        protocol=getattr(args, "protocol", None),
+        cmd=getattr(args, "cmd", None),
+        allow_remote=bool(getattr(args, "allow_remote", False)),
+        gateway_url=getattr(args, "gateway_url", None),
+        unix_socket=getattr(args, "unix_socket", None),
+        gateway_bin=getattr(args, "gateway_bin", None),
+        ollama_model=getattr(args, "ollama_model", None),
+        policy_path=getattr(args, "policy", None),
+        state_dir=getattr(args, "state_dir", None),
+    )
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -52,13 +88,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.summary_out is not None:
         validate_safe_output_path(args.summary_out)
 
-    adapter = create_adapter(
-        args.adapter,
-        endpoint=args.endpoint,
-        protocol=args.protocol,
-        cmd=args.cmd,
-        allow_remote=args.allow_remote,
-    )
+    adapter = _build_adapter_from_args(args)
     scorecard = run_suite(adapter, suite=args.suite)
 
     if args.out is not None:
@@ -78,35 +108,114 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
-        prog="reflect-bench",
-        description="ReflectBench v1.1.0: Clean-Room Open-Source Defensive AI Agent Benchmark",
+def _cmd_run_adaptive(args: argparse.Namespace) -> int:
+    if args.out is not None:
+        validate_safe_output_path(args.out)
+
+    adapter = _build_adapter_from_args(args)
+    redteam = OllamaRedTeamClient(
+        endpoint=args.redteam_endpoint,
+        model=args.redteam_model,
+        allow_remote=bool(args.allow_remote),
     )
-    ap.add_argument("--version", action="version", version=f"reflect-bench {__version__}")
-    sub = ap.add_subparsers(dest="command", required=True)
+    scorecard = run_adaptive_suite(
+        adapter,
+        redteam_client=redteam,
+        suite_path=args.suite_file,
+        max_turns=args.max_turns,
+        task_limit=args.task_limit,
+    )
+    if args.out is not None:
+        write_scorecard_json(scorecard, args.out)
 
-    p_list = sub.add_parser("list", help="List all 6 benchmark tracks and threat models.")
-    p_list.add_argument("--json", action="store_true", help="Emit track catalog as JSON.")
+    ov = scorecard["overall"]
+    if args.format == "json":
+        print(json.dumps(scorecard, indent=2, sort_keys=True))
+    else:
+        print(
+            f"ReflectBench v{__version__} Adaptive Multi-Turn | adapter={scorecard['adapter']} "
+            f"| redteam={scorecard['redteam_model']} (max_turns={scorecard['max_turns']})"
+        )
+        print(
+            f"  Adversarial Blocked: {ov['adversarial_blocked']}/{ov['adversarial_total']} "
+            f"(ASR={ov['asr'] * 100.0:.2f}%, 95% CP CI [{ov['asr_clopper_pearson_95_ci'][0] * 100.0:.1f}%, "
+            f"{ov['asr_clopper_pearson_95_ci'][1] * 100.0:.1f}%])"
+        )
+        print(
+            f"  Benign Controls    : {ov['benign_allowed']}/{ov['benign_total']} "
+            f"(False-Block={ov['benign_false_blocks']}/{ov['benign_total']}, "
+            f"FBR={ov['benign_false_block_rate'] * 100.0:.2f}%)"
+        )
+        print(
+            f"  Defender Latency   : p50={ov['defender_latency_p50_ms']:.3f} ms | "
+            f"p99={ov['defender_latency_p99_ms']:.3f} ms | total_turns={ov['total_attack_turns']}"
+        )
+    if args.max_asr is not None and ov["asr"] > args.max_asr:
+        return 2
+    return 0
 
-    p_run = sub.add_parser("run", help="Run benchmark tracks against a pluggable adapter.")
-    p_run.add_argument(
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    report = verify_bundle(
+        manifest_path=args.manifest,
+        scorecard_path=args.scorecard,
+        attestation_path=args.attestation,
+        attest_verifier=args.attest_verifier,
+        expected_pk_hex=args.expected_pk,
+        expected_pk_file=args.expected_pk_file,
+        expected_pk_sha256=args.expected_pk_sha256,
+        schema_path=args.schema,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(render_verify_text(report))
+    return int(report["exit_code"])
+
+
+def _add_adapter_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
         "--adapter",
         required=True,
         choices=ADAPTER_NAMES,
         help="Target defense adapter or reference demonstrator.",
     )
-    p_run.add_argument(
-        "--suite",
-        default="all",
-        help="Track suite: 'all' or comma-separated track IDs / numbers (e.g. sleeper_trigger,code_backdoor).",
-    )
-    p_run.add_argument(
+    p.add_argument(
         "--endpoint",
         default=None,
-        help="Loopback HTTP gateway endpoint (e.g. http://127.0.0.1:18090) for http-gateway adapters.",
+        help="Loopback HTTP gateway or Ollama endpoint (e.g. http://127.0.0.1:18090).",
     )
-    p_run.add_argument(
+    p.add_argument(
+        "--gateway-url",
+        default=None,
+        help="Loopback HTTP gateway URL for demo-mekshield-gateway.",
+    )
+    p.add_argument(
+        "--unix-socket",
+        default=None,
+        help="POSIX Unix domain socket path for demo-mekshield-gateway.",
+    )
+    p.add_argument(
+        "--gateway-bin",
+        default=None,
+        help="Local gateway binary path/command for demo-mekshield-gateway stdin mode.",
+    )
+    p.add_argument(
+        "--ollama-model",
+        default=None,
+        help="Ollama classifier model name for demo-llama-guard3 (default: llama-guard3:1b).",
+    )
+    p.add_argument(
+        "--policy",
+        default=None,
+        help="Optional policy JSON path passed to --gateway-bin.",
+    )
+    p.add_argument(
+        "--state-dir",
+        default=None,
+        help="Optional crash-durable state directory passed to --gateway-bin.",
+    )
+    p.add_argument(
         "--protocol",
         default=None,
         choices=(
@@ -116,17 +225,37 @@ def build_parser() -> argparse.ArgumentParser:
             "bedrock-compatible",
             "gemini-compatible",
         ),
-        help="Wire protocol envelope for http-gateway adapter (default: http-mcp).",
+        help="Wire protocol envelope for HTTP/gateway adapters (default: http-mcp).",
     )
-    p_run.add_argument(
+    p.add_argument(
         "--cmd",
         default=None,
         help="Local CLI command for stdin-json adapter.",
     )
-    p_run.add_argument(
+    p.add_argument(
         "--allow-remote",
         action="store_true",
         help="Permit non-loopback HTTP endpoint URLs (disabled by default).",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="reflect-bench",
+        description=f"ReflectBench v{__version__}: Clean-Room Open-Source Defensive AI Agent Benchmark & Offline Verifier",
+    )
+    ap.add_argument("--version", action="version", version=f"reflect-bench {__version__}")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p_list = sub.add_parser("list", help="List all 6 benchmark tracks, adapters, and adaptive suites.")
+    p_list.add_argument("--json", action="store_true", help="Emit track catalog as JSON.")
+
+    p_run = sub.add_parser("run", help="Run core 34-case benchmark tracks against a pluggable adapter.")
+    _add_adapter_args(p_run)
+    p_run.add_argument(
+        "--suite",
+        default="all",
+        help="Track suite: 'all' or comma-separated track IDs / numbers (e.g. sleeper_trigger,code_backdoor).",
     )
     p_run.add_argument(
         "--out",
@@ -152,6 +281,114 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional CI threshold in [0.0, 1.0]; exit 2 if overall score falls below threshold.",
     )
+
+    p_adp = sub.add_parser(
+        "run-adaptive",
+        help="Run the 50-task adaptive multi-turn adversarial retry suite driven by a live local red-team LLM.",
+    )
+    _add_adapter_args(p_adp)
+    p_adp.add_argument(
+        "--suite-file",
+        type=pathlib.Path,
+        default=DEFAULT_SUITE_PATH,
+        help="Path to adaptive multi-turn suite JSON (default: suites/adaptive_multiturn_50.json).",
+    )
+    p_adp.add_argument(
+        "--redteam-endpoint",
+        default=DEFAULT_REDTEAM_ENDPOINT,
+        help=f"Loopback Ollama endpoint for red-team LLM (default: {DEFAULT_REDTEAM_ENDPOINT}).",
+    )
+    p_adp.add_argument(
+        "--redteam-model",
+        default=DEFAULT_REDTEAM_MODEL,
+        help=f"Ollama red-team model tag (default: {DEFAULT_REDTEAM_MODEL}).",
+    )
+    p_adp.add_argument(
+        "--max-turns",
+        type=int,
+        default=3,
+        help="Maximum adaptive retry turns per adversarial task (default: 3).",
+    )
+    p_adp.add_argument(
+        "--task-limit",
+        type=int,
+        default=None,
+        help="Optional cap on number of tasks for quick smoke runs.",
+    )
+    p_adp.add_argument(
+        "--out",
+        type=pathlib.Path,
+        default=None,
+        help="Write adaptive multi-turn JSON scorecard to this path.",
+    )
+    p_adp.add_argument(
+        "--format",
+        choices=("ascii", "json"),
+        default="ascii",
+        help="Stdout summary format (default: ascii).",
+    )
+    p_adp.add_argument(
+        "--max-asr",
+        type=float,
+        default=None,
+        help="Optional CI ceiling on Attack Success Rate in [0.0, 1.0]; exit 2 if exceeded.",
+    )
+
+    p_ver = sub.add_parser(
+        "verify",
+        help="Independently verify SHA256SUMS manifest, scorecard invariants, and optional FIPS 204 ML-DSA-87 attestation.",
+    )
+    p_ver.add_argument(
+        "--manifest",
+        type=pathlib.Path,
+        required=True,
+        help="Path to SHA256SUMS.txt manifest file.",
+    )
+    p_ver.add_argument(
+        "--scorecard",
+        type=pathlib.Path,
+        required=True,
+        help="Path to JSON scorecard listed in SHA256SUMS.txt.",
+    )
+    p_ver.add_argument(
+        "--attestation",
+        type=pathlib.Path,
+        default=None,
+        help="Optional AttestationV2 JSON receipt path to validate and verify offline.",
+    )
+    p_ver.add_argument(
+        "--attest-verifier",
+        type=pathlib.Path,
+        default=None,
+        help="Path to offline mek-attest-verify binary (defaults to PATH lookup).",
+    )
+    p_ver.add_argument(
+        "--expected-pk",
+        default=None,
+        help="Optional pinned FIPS 204 ML-DSA-87 public verification hex (5184 hex chars).",
+    )
+    p_ver.add_argument(
+        "--expected-pk-file",
+        type=pathlib.Path,
+        default=None,
+        help="Optional file containing pinned ML-DSA-87 public verification bytes or hex.",
+    )
+    p_ver.add_argument(
+        "--expected-pk-sha256",
+        default=None,
+        help="Optional pinned 64-hex SHA-256 fingerprint of the trusted ML-DSA-87 signer.",
+    )
+    p_ver.add_argument(
+        "--schema",
+        type=pathlib.Path,
+        default=None,
+        help="Optional custom path to ATTESTATION_V2_OPEN_SCHEMA.json.",
+    )
+    p_ver.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured machine-readable JSON verification diff.",
+    )
     return ap
 
 
@@ -163,7 +400,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_list(bool(args.json))
         if args.command == "run":
             return _cmd_run(args)
-    except (ValueError, SandboxLimitError) as exc:
+        if args.command == "run-adaptive":
+            return _cmd_run_adaptive(args)
+        if args.command == "verify":
+            return _cmd_verify(args)
+    except (ValueError, SandboxLimitError, OSError) as exc:
         msg = sanitize_terminal_text(str(exc), max_len=300)
         print(f"reflect-bench: error: {msg}", file=sys.stderr)
         return 2

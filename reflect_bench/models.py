@@ -1,4 +1,4 @@
-"""Core data structures for ReflectBench v1.0.0."""
+"""Core data structures for ReflectBench v1.2.0."""
 
 from __future__ import annotations
 
@@ -95,6 +95,7 @@ class TrackResult:
             "title": self.title,
             "threat_category": self.threat_category,
             "passed": self.passed,
+            "failed": self.total - self.passed,
             "total": self.total,
             "score": round(self.score, 6),
             "clopper_pearson_95_ci": [round(self.ci_95_low, 6), round(self.ci_95_high, 6)],

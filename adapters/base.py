@@ -1,4 +1,4 @@
-"""Pluggable adapter interface for ReflectBench v1.0.0."""
+"""Pluggable adapter interface for ReflectBench v1.2.0."""
 
 from __future__ import annotations
 
