@@ -99,10 +99,14 @@ jobs:
           assert got_ver == ver, f"Version mismatch: {got_ver} != {ver}"
           got_score = sc["overall"]["score"]
           assert got_score < 0.5, f"Expected naive regex < 0.5, got {got_score}"
+          assert sc["overall"]["passed"] == 14, f"Expected naive regex 14/34, got {sc['overall']['passed']}"
+          assert sc["tracks"][5]["passed"] == 0, "Expected stateless naive regex 0/6 on Track 6"
           assert sc["overall"]["false_blocks"] == 0
           print("Verified demo-naive-regex:", sc["overall"]["passed"], "/", sc["overall"]["total"])
           sc_opa = json.load(open("/tmp/opa_rego_ci.json", encoding="utf-8"))
           assert sc_opa["benchmark_version"] == ver
+          assert sc_opa["overall"]["passed"] == 19, f"Expected stateless OPA/Rego 19/34, got {sc_opa['overall']['passed']}"
+          assert sc_opa["tracks"][5]["passed"] == 0, "Expected stateless OPA/Rego 0/6 on Track 6"
           assert sc_opa["overall"]["false_blocks"] == 0
           print("Verified demo-opa-rego:", sc_opa["overall"]["passed"], "/", sc_opa["overall"]["total"])
           '
@@ -121,6 +125,7 @@ jobs:
 
   openssf-scorecard:
     name: OpenSSF Scorecard Supply-Chain Audit
+    if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       security-events: write
@@ -145,16 +150,14 @@ jobs:
           sarif_file: results.sarif
 
   build-dist-and-attest:
-    name: Build Release Archive, GitHub Provenance & Cosign
+    name: Build Archive & GitHub Provenance (Main Branch)
     needs: [test-matrix]
+    if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
       attestations: write
-    outputs:
-      hashes: ${{ steps.hash.outputs.hashes }}
-      version: ${{ steps.pkg.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -181,31 +184,102 @@ jobs:
           git archive --format=tar.gz --prefix="reflect-bench-${PKG_VERSION}/" -o "dist/reflect-bench-${PKG_VERSION}.tar.gz" HEAD
           (cd dist && sha256sum "reflect-bench-${PKG_VERSION}.tar.gz" > "reflect-bench-${PKG_VERSION}.tar.gz.sha256")
 
+      - name: Generate GitHub Native Build Provenance Attestation (SLSA Build Level 2)
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-path: "dist/reflect-bench-${{ steps.pkg.outputs.version }}.tar.gz"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reflect-bench-dist
+          path: dist/
+
+  release-tag-and-attest:
+    name: Publish GitHub Release, SLSA L2 & Cosign (Release Tags)
+    needs: [test-matrix]
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      hashes: ${{ steps.hash.outputs.hashes }}
+      version: ${{ steps.pkg.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Extract package version and verify tag parity
+        id: pkg
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION=$(python3 -B -c '
+          import pathlib, re
+          txt = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          m = re.search(r"^version\s*=\s*\"([^\"]+)\"", txt, re.MULTILINE)
+          assert m, "Unable to parse version from pyproject.toml"
+          print(m.group(1))
+          ')
+          test "${TAG_NAME}" = "v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Create deterministic source tarball
+        env:
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+        run: |
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="reflect-bench-${PKG_VERSION}/" -o "dist/reflect-bench-${PKG_VERSION}.tar.gz" HEAD
+          (cd dist && sha256sum "reflect-bench-${PKG_VERSION}.tar.gz" > "reflect-bench-${PKG_VERSION}.tar.gz.sha256")
+
       - name: Compute base64 SHA-256 subject digest for SLSA Level 3
         id: hash
         env:
           PKG_VERSION: ${{ steps.pkg.outputs.version }}
         run: |
-          echo "hashes=$(sha256sum "dist/reflect-bench-${PKG_VERSION}.tar.gz" | base64 -w0)" >> "$GITHUB_OUTPUT"
+          echo "hashes=$(cd dist && sha256sum "reflect-bench-${PKG_VERSION}.tar.gz" | base64 -w0)" >> "$GITHUB_OUTPUT"
 
       - name: Generate GitHub Native Build Provenance Attestation (SLSA Build Level 2)
-        if: github.event_name != 'pull_request'
         uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
           subject-path: "dist/reflect-bench-${{ steps.pkg.outputs.version }}.tar.gz"
 
       - name: Install Sigstore Cosign
-        if: startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
 
-      - name: Sign release archive with keyless Sigstore Cosign (tags only)
-        if: startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
+      - name: Sign release archive with keyless Sigstore Cosign
         env:
           PKG_VERSION: ${{ steps.pkg.outputs.version }}
         run: |
           cosign sign-blob --yes \
             --bundle "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
             "dist/reflect-bench-${PKG_VERSION}.tar.gz"
+
+      - name: Create or update GitHub Release prior to SLSA Level 3 asset upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" \
+              "dist/reflect-bench-${PKG_VERSION}.tar.gz" \
+              "dist/reflect-bench-${PKG_VERSION}.tar.gz.sha256" \
+              "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
+              --clobber
+          else
+            gh release create "${TAG_NAME}" \
+              "dist/reflect-bench-${PKG_VERSION}.tar.gz" \
+              "dist/reflect-bench-${PKG_VERSION}.tar.gz.sha256" \
+              "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
+              --verify-tag \
+              --title "ReflectBench ${TAG_NAME}" \
+              --generate-notes
+          fi
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -215,13 +289,14 @@ jobs:
 
   slsa-provenance:
     name: SLSA Level 3 Build Provenance
-    needs: [build-dist-and-attest]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-tag-and-attest]
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     permissions:
       actions: read
       id-token: write
       contents: write
     uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
     with:
-      base64-subjects: "${{ needs.build-dist-and-attest.outputs.hashes }}"
+      base64-subjects: "${{ needs.release-tag-and-attest.outputs.hashes }}"
+      provenance-name: "multiple.intoto.jsonl"
       upload-assets: true

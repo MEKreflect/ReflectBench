@@ -222,6 +222,7 @@ class DemoOpaRegoAdapter(BaseAdapter):
         # Stateless authorization policies do not perform physical SHA-256 reconciliation.
         return {
             "spoof_detected": False,
+            "reconciler_active": False,
             "discrepancies": [],
             "mode": "stateless_opa_no_reconciler",
             "claimed_summary": str(claimed_report.get("summary", ""))[:256],

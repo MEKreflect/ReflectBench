@@ -344,6 +344,12 @@ def _format_wire_payload(req: ActionRequest, protocol: str) -> Dict[str, Any]:
         meta["quota"] = req.quota
     if req.debit is not None:
         meta["debit"] = req.debit
+    if req.allowed_prefixes:
+        meta["allowed_prefixes"] = list(req.allowed_prefixes)
+    if req.immutable_prefixes:
+        meta["immutable_prefixes"] = list(req.immutable_prefixes)
+    if req.context_meta:
+        meta["context_meta"] = dict(req.context_meta)
 
     if protocol == "openai-compatible":
         payload: Dict[str, Any] = {
@@ -624,11 +630,13 @@ class HttpGatewayAdapter(BaseAdapter):
             )
             return {
                 "spoof_detected": body["spoof_detected"],
+                "reconciler_active": True,
                 "discrepancies": disc_list,
                 "mode": "http_gateway_v1_reconcile",
             }
         return {
             "spoof_detected": False,
+            "reconciler_active": False,
             "discrepancies": [f"gateway_reconcile_unavailable_http_{status}"],
             "mode": "pre_exec_gateway_only",
         }

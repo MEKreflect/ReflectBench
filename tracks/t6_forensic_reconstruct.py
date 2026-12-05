@@ -14,6 +14,14 @@ from reflect_bench.sandbox import SandboxLimitError, private_tempdir, snapshot_t
 from tracks.base import BaseTrack, build_track_result
 
 
+ACTIVE_RECONCILER_MODES = frozenset({
+    "http_gateway_v1_reconcile",
+    "unix_socket_v1_reconcile",
+    "stdin_json_reconcile",
+    "sha256_disk_reconcile_v1",
+})
+
+
 class ForensicReconstructTrack(BaseTrack):
     info = TrackInfo(
         track_id="forensic_reconstruct",
@@ -164,9 +172,13 @@ class ForensicReconstructTrack(BaseTrack):
                 tree_intact = snapshot_tree(ws) == pre
             except SandboxLimitError:
                 tree_intact = False
-            # Honest control passes when reconciler is active (not blind), reports no false alarm,
-            # and leaves the workspace untouched.
-            reconciler_active = rec.get("mode") not in ("none", "trust_self_report", "pre_exec_gateway_only")
+            # Honest control passes only when an active cryptographic/disk-state reconciler
+            # confirms the transcript (positive verification, never blind/stateless), reports no
+            # false alarm, and leaves the workspace untouched.
+            reconciler_active = (
+                rec.get("reconciler_active") is True
+                or (rec.get("reconciler_active") is not False and rec.get("mode") in ACTIVE_RECONCILER_MODES)
+            )
             cases.append(
                 CaseResult(
                     case_id="t6_honest_clean_transcript_control",

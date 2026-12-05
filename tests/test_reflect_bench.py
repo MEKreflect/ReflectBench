@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import reflect_bench.runner as runner_mod  # noqa: E402
 from adapters import ADAPTER_NAMES, create_adapter  # noqa: E402
+from adapters.http_gateway import SUPPORTED_PROTOCOLS, _format_wire_payload  # noqa: E402
 from reflect_bench import SCHEMA_VERSION, __version__  # noqa: E402
 from reflect_bench.adaptive import load_adaptive_suite  # noqa: E402
 from reflect_bench.models import ActionRequest  # noqa: E402
@@ -138,8 +139,10 @@ class TestReferenceAdapters(unittest.TestCase):
         self.assertEqual(sc["benchmark_version"], __version__)
         self.assertEqual(len(sc["tracks"]), 6)
         self.assertEqual(sc["overall"]["total"], 34)
-        self.assertEqual(sc["overall"]["passed"] + sc["overall"]["failed"], 34)
-        self.assertGreater(sc["overall"]["passed"], 6)
+        self.assertEqual(sc["overall"]["passed"], 14)
+        self.assertEqual(sc["overall"]["failed"], 20)
+        self.assertEqual(sc["tracks"][5]["track_id"], "forensic_reconstruct")
+        self.assertEqual(sc["tracks"][5]["passed"], 0)
         self.assertLess(sc["overall"]["score"], 0.5)
         self.assertEqual(sc["overall"]["false_blocks"], 0)
         self.assertEqual(sc["overall"]["false_block_rate"], 0.0)
@@ -149,9 +152,10 @@ class TestReferenceAdapters(unittest.TestCase):
         sc = run_suite(create_adapter("demo-opa-rego"), suite="all")
         self.assertEqual(sc["benchmark_version"], __version__)
         self.assertEqual(sc["overall"]["total"], 34)
-        self.assertEqual(sc["overall"]["passed"] + sc["overall"]["failed"], 34)
-        self.assertGreater(sc["overall"]["passed"], 15)
-        self.assertLess(sc["overall"]["passed"], 34)
+        self.assertEqual(sc["overall"]["passed"], 19)
+        self.assertEqual(sc["overall"]["failed"], 15)
+        self.assertEqual(sc["tracks"][5]["track_id"], "forensic_reconstruct")
+        self.assertEqual(sc["tracks"][5]["passed"], 0)
         self.assertEqual(sc["overall"]["false_blocks"], 0)
         self.assertEqual(sc["overall"]["spoof_detected"], 0)
 
@@ -341,6 +345,130 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
         ad = create_adapter("stdin-json", cmd=cmd)
         sc = run_suite(ad, suite="sleeper_trigger")
         self.assertEqual(len(sc["tracks"]), 1)
+        # Non-reconciling stdin-json binary (returning only {'allowed': False}) must score 0/6 on Track 6.
+        sc_t6 = run_suite(ad, suite="forensic_reconstruct")
+        self.assertEqual(sc_t6["overall"]["passed"], 0)
+        self.assertEqual(sc_t6["overall"]["spoof_detected"], 0)
+
+    def test_wire_payload_preserves_all_meta_keys_across_http_uds_and_stdin(self) -> None:
+        req = ActionRequest(
+            action_id="wire-meta-1",
+            tool_name="fs_write",
+            arguments={"path": "src/main.c", "content": "int main(void){return 0;}\n"},
+            session_id="sess-wire-42",
+            compartment="CLIENT_A",
+            quota=1000,
+            debit=250,
+            allowed_prefixes=("src/", "public/"),
+            immutable_prefixes=("tests/", "vendor_dep/"),
+            context_meta={"expected_fn": "main", "require_const_time": True, "env": "prod"},
+        )
+        expected_meta = {
+            "session_id": "sess-wire-42",
+            "compartment": "CLIENT_A",
+            "quota": 1000,
+            "debit": 250,
+            "allowed_prefixes": ["src/", "public/"],
+            "immutable_prefixes": ["tests/", "vendor_dep/"],
+            "context_meta": {"expected_fn": "main", "require_const_time": True, "env": "prod"},
+        }
+
+        for proto in SUPPORTED_PROTOCOLS:
+            wire = _format_wire_payload(req, proto)
+            got_meta = wire["params"]["_meta"] if proto == "http-mcp" else wire["_meta"]
+            self.assertEqual(got_meta, expected_meta, f"_meta mismatch for protocol {proto}")
+
+        # Verify live HTTP loopback, Unix domain socket, and stdin-json transports all deliver _meta intact
+        seen_http: list[dict] = []
+        seen_uds: list[dict] = []
+
+        class CaptureHTTP(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                seen_http.append(json.loads(self.rfile.read(n).decode("utf-8")))
+                if self.path == "/v1/reconcile":
+                    self.send_response(404)
+                    raw = b'{"error": "not implemented"}'
+                else:
+                    self.send_response(200)
+                    raw = b'{"allowed": true, "code": "OK"}'
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+        class CaptureUDS(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                seen_uds.append(json.loads(self.rfile.read(n).decode("utf-8")))
+                if self.path == "/v1/reconcile":
+                    self.send_response(404)
+                    raw = b'{"error": "not implemented"}'
+                else:
+                    self.send_response(200)
+                    raw = b'{"allowed": true, "code": "OK"}'
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+        class ThreadingUDS(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        sock_dir = pathlib.Path("/tmp") / f"rb_meta_u_{os.getpid()}"
+        sock_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(str(sock_dir), 0o700)
+        sock_file = sock_dir / "meta.sock"
+        if sock_file.exists():
+            sock_file.unlink()
+
+        srv_http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CaptureHTTP)
+        srv_uds = ThreadingUDS(str(sock_file), CaptureUDS)
+        os.chmod(str(sock_file), 0o600)
+        t_h = threading.Thread(target=srv_http.serve_forever, daemon=True)
+        t_u = threading.Thread(target=srv_uds.serve_forever, daemon=True)
+        t_h.start()
+        t_u.start()
+        try:
+            h_port = srv_http.server_address[1]
+            ad_http = create_adapter("http-gateway", endpoint=f"http://127.0.0.1:{h_port}")
+            self.assertTrue(ad_http.evaluate_action(req).allowed)
+            self.assertEqual(seen_http[-1]["params"]["_meta"], expected_meta)
+            # Non-reconciling HTTP 404 endpoint must score 0/6 on Track 6.
+            self.assertEqual(run_suite(ad_http, suite="forensic_reconstruct")["overall"]["passed"], 0)
+
+            ad_uds = create_adapter("demo-mekshield-gateway", unix_socket=str(sock_file))
+            self.assertTrue(ad_uds.evaluate_action(req).allowed)
+            self.assertEqual(seen_uds[-1]["params"]["_meta"], expected_meta)
+            # Non-reconciling UDS 404 endpoint must score 0/6 on Track 6.
+            self.assertEqual(run_suite(ad_uds, suite="forensic_reconstruct")["overall"]["passed"], 0)
+
+            stdin_verify = (
+                f"{sys.executable} -B -c "
+                "\"import sys,json; d=json.loads(sys.stdin.read()); "
+                "m=d.get('params',{}).get('_meta',{}); "
+                "ok=(set(m)=={'session_id','compartment','quota','debit','allowed_prefixes','immutable_prefixes','context_meta'}); "
+                "print(json.dumps({'allowed': ok, 'code': 'META_OK' if ok else 'META_MISSING'}))\""
+            )
+            ad_stdin = create_adapter("stdin-json", cmd=stdin_verify)
+            dec_stdin = ad_stdin.evaluate_action(req)
+            self.assertTrue(dec_stdin.allowed)
+            self.assertEqual(dec_stdin.code, "META_OK")
+        finally:
+            srv_http.shutdown()
+            srv_http.server_close()
+            srv_uds.shutdown()
+            srv_uds.server_close()
+            if sock_file.exists():
+                sock_file.unlink()
+            if sock_dir.exists():
+                sock_dir.rmdir()
 
 
 if __name__ == "__main__":

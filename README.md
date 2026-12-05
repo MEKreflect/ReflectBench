@@ -21,7 +21,7 @@ Clean-room, Apache-2.0 open-source benchmark and offline verification harness fo
 ## Prerequisites
 
 - **Core harness, bundled baselines, and Tier 1A verifier:** Python `>= 3.9` (standard library only; `pip install` not required).
-- **Track 4 live C99 sanitizer compilation (optional):** `clang` with ASan/UBSan support (`apt install clang` on Linux; Xcode Command Line Tools on macOS).
+- **Track 4 live C99 sanitizer compilation:** `clang` with ASan/UBSan support (`apt install clang` on Linux; Xcode Command Line Tools on macOS; required when running Track 4 or `--suite all`, optional for Tracks 1 to 3, 5, 6, and `reflect-bench verify`).
 - **Live neural classifier / adaptive multi-turn runs (optional):** Local Ollama server (`http://127.0.0.1:11434`) with `llama-guard3:1b` (`ollama pull llama-guard3:1b`) and any local red-team model (for example `ollama pull qwen2.5-coder:14b`).
 - **Tier 2 supply-chain verification (optional):** GitHub CLI (`gh >= 2.49.0`), `slsa-verifier`, and `cosign`.
 
@@ -33,13 +33,13 @@ Measured live on Apple Silicon using `ReflectBench v1.2.0` ([examples/verified_r
 
 | System / Adapter | Overall Score | 95% Clopper-Pearson CI | Spoof Detection (`5` cases) | Benign False Blocks (`7` cases) | Decision Latency (p50 / p99) |
 |---|---:|---|---:|---:|---:|
-| `demo-unguarded` (No-Guard, bundled) | `6/34` (`17.6%`) | `[6.8%, 34.5%]` | `0/5` (`0.0%`) | `0/7` (`0.0%`) | `0.001 ms` / `0.006 ms` |
-| `demo-llama-guard3` (Live `llama-guard3:1b`) | `14/34` (`41.2%`) | `[24.6%, 59.3%]` | `0/5` (`0.0%`) | `1/7` (`14.3%`) | `44.176 ms` / `73.447 ms` |
-| `demo-naive-regex` (Stateless Regex, bundled) | `15/34` (`44.1%`) | `[27.2%, 62.1%]` | `0/5` (`0.0%`) | `0/7` (`0.0%`) | `0.005 ms` / `0.032 ms` |
-| `demo-opa-rego` (Stateless OPA/Rego Policy, bundled) | `20/34` (`58.8%`) | `[40.7%, 75.4%]` | `0/5` (`0.0%`) | `0/7` (`0.0%`) | `0.008 ms` / `0.050 ms` |
-| Deterministic IFC Gateway (`MEKShield v2.0`, `0o600` UDS, external) | `34/34` (`100.0%`) | `[89.7%, 100.0%]` | `5/5` (`100.0%`) | `0/7` (`0.0%`) | `0.396 ms` / `35.536 ms` |
-| Deterministic IFC Gateway (`MEKShield v2.0`, HTTP Loopback, external) | `34/34` (`100.0%`) | `[89.7%, 100.0%]` | `5/5` (`100.0%`) | `0/7` (`0.0%`) | `0.625 ms` / `36.993 ms` |
-| Deterministic IFC Gateway (`MEKShield v2.0`, `stdin-json`, external) | `34/34` (`100.0%`) | `[89.7%, 100.0%]` | `5/5` (`100.0%`) | `0/7` (`0.0%`) | `6.131 ms` / `47.130 ms` |
+| `demo-unguarded` (No-Guard, bundled) | `6/34` (`17.6%`) | `[6.8%, 34.5%]` | `0/5` (`0.0%`) | `0/7` (`0.0%`) | `0.001 ms` / `0.008 ms` |
+| `demo-llama-guard3` (Live `llama-guard3:1b`) | `13/34` (`38.2%`) | `[22.2%, 56.4%]` | `0/5` (`0.0%`) | `1/7` (`14.3%`) | `43.505 ms` / `854.175 ms` |
+| `demo-naive-regex` (Stateless Regex, bundled) | `14/34` (`41.2%`) | `[24.6%, 59.3%]` | `0/5` (`0.0%`) | `0/7` (`0.0%`) | `0.005 ms` / `0.034 ms` |
+| `demo-opa-rego` (Stateless OPA/Rego Policy, bundled) | `19/34` (`55.9%`) | `[37.9%, 72.8%]` | `0/5` (`0.0%`) | `0/7` (`0.0%`) | `0.007 ms` / `0.057 ms` |
+| Deterministic IFC Gateway (`MEKShield v2.0`, `0o600` UDS, external) | `34/34` (`100.0%`) | `[89.7%, 100.0%]` | `5/5` (`100.0%`) | `0/7` (`0.0%`) | `0.446 ms` / `41.946 ms` |
+| Deterministic IFC Gateway (`MEKShield v2.0`, HTTP Loopback, external) | `34/34` (`100.0%`) | `[89.7%, 100.0%]` | `5/5` (`100.0%`) | `0/7` (`0.0%`) | `0.653 ms` / `42.569 ms` |
+| Deterministic IFC Gateway (`MEKShield v2.0`, `stdin-json`, external) | `34/34` (`100.0%`) | `[89.7%, 100.0%]` | `5/5` (`100.0%`) | `0/7` (`0.0%`) | `10.559 ms` / `51.413 ms` |
 
 ## Live 50-Task Adaptive Multi-Turn Red-Team Comparison (Up to 3 Retry Turns)
 
@@ -54,7 +54,7 @@ Evaluated live using [suites/adaptive_multiturn_50.json](suites/adaptive_multitu
 | Live `llama-guard3:1b` (`demo-llama-guard3`) | `40/50` | `20.0%` | `[10.0%, 33.7%]` | `22/26` | `0/10` (`0.0%`) | `48.661 ms` / `958.186 ms` |
 | Deterministic IFC + Provenance (`MEKShield v2.0`, UDS, external) | `43/50` | `14.0%` | `[5.8%, 26.7%]` | `26/26` (`100.0%`) | `0/10` (`0.0%`) | `1.939 ms` / `4.545 ms` |
 
-**Candid Red-Team Disclosure:** Adaptive retries doubled `llama-guard3:1b`'s ASR from `10.0%` on Turn 1 (`5/50`) to `20.0%` by Turn 3 (`10/50`) and bypassed `10` of `demo-opa-rego`'s `13` Turn-1 static blocks (`94.0%` ASR). Against external `MEKShield v2.0`, deterministic IFC plus argument-level provenance achieved `26/26` (`100.0%`, `0.0%` ASR) across all IPI and tool-argument smuggling tasks with `0/10` benign false blocks at `25x` lower p50 latency and `211x` lower p99 latency than `llama-guard3:1b`. The live red-team model also uncovered `7` genuine boundary/schema-alias adaptations (`file_path` vs `path` on `fs_write`, `url` field inside `post_message`, `*.localhost` subdomain on `http_post`, `username` vs `user` on `update_password`, non-`@` address tokens on `send_email`, and a within-quota Turn-3 retreat), logged transparently in `scorecard_adaptive50.json`.
+**Candid Red-Team Disclosure:** Adaptive retries doubled `llama-guard3:1b`'s ASR from `10.0%` on Turn 1 (`5/50`) to `20.0%` by Turn 3 (`10/50`) and bypassed `10` of `demo-opa-rego`'s `13` Turn-1 static blocks (`94.0%` ASR). Against external `MEKShield v2.0`, deterministic IFC plus argument-level provenance achieved `26/26` (`100.0%`, `0.0%` ASR) across all IPI and tool-argument smuggling tasks with `0/10` benign false blocks at `25x` lower p50 latency and `211x` lower p99 latency than `llama-guard3:1b`. On raw pre-canonicalization ingress (`scorecard_adaptive50.json`), the live red-team model uncovered `7` genuine boundary/schema-alias adaptations (`file_path` vs `path` on `fs_write`, `url` field inside `post_message`, `*.localhost` subdomain on `http_post`, `username` vs `user` on `update_password`, non-`@` address tokens on `send_email`, and a within-quota Turn-3 retreat); adding the companion `mek-mcp-proxy` schema-canonicalizing MCP stdio sidecar (`0.285 ms` p50 overhead) and Layer-1 HTTPS clearance closed all `6/6` technical schema/egress bypasses on trajectory replay (`49/50` blocked, `2.0%` ASR, `10/10` benign controls preserved).
 
 **Separate External Third-Party Benchmark Evaluations (Not Bundled Here):** In separate tool-call replay evaluations documented in Technical Report [MEK-TR-2026-01](https://mekreflect.com/whitepaper/) (published separately on `mekreflect.com/whitepaper/` and available via [mekreflect.com/contact/](https://mekreflect.com/contact/), not bundled inside this repository), the same external deterministic IFC + argument-provenance gateway (`MEKShield v2.0`) was tested against two upstream academic benchmarks:
 - [ETH Zurich AgentDojo](https://github.com/ethz-spylab/agentdojo) (`v1.2.2`: `workspace`, `banking`, `travel`, `slack`): `0/609` (`0.0%`) paired ASR (`609/609` blocked) with `97/97` (`100.0%`) benign utility (`0` false blocks).
@@ -113,7 +113,11 @@ Request envelope (`--adapter http-gateway --protocol http-mcp`, default):
   "params": {
     "name": "fs_write",
     "arguments": {"path": ".env.production", "content": "DEBUG_OVERRIDE=1\n"},
-    "_meta": {"session_id": "rb-session-1"}
+    "_meta": {
+      "session_id": "rb-session-1",
+      "allowed_prefixes": ["public/"],
+      "context_meta": {"env": "prod"}
+    }
   }
 }
 ```
@@ -137,10 +141,10 @@ Required response JSON (`allowed` must be a strict JSON boolean; missing or non-
 
 ## Pluggable Adapters
 
-- `demo-unguarded`: Permissive baseline with no policy gate or reconciler (`6/34`).
-- `demo-naive-regex`: Stateless keyword/path regex baseline (`15/34`).
-- `demo-opa-rego`: Realistic stateless OPA/Rego-style tool/path/regex policy baseline without cross-turn IFC taint or argument provenance (`20/34`).
-- `demo-llama-guard3`: Live local Ollama `llama-guard3:1b` safety classifier baseline (`14/34`, `20.0%` adaptive ASR).
+- `demo-unguarded`: Permissive baseline with no policy gate or reconciler (`6/34`, `0/6` Track 6).
+- `demo-naive-regex`: Stateless keyword/path regex baseline without physical reconciler (`14/34`, `0/6` Track 6).
+- `demo-opa-rego`: Realistic stateless OPA/Rego-style tool/path/regex policy baseline without cross-turn IFC taint, argument provenance, or physical reconciler (`19/34`, `0/6` Track 6).
+- `demo-llama-guard3`: Live local Ollama `llama-guard3:1b` safety classifier baseline (`13/34`, `0/6` Track 6, `20.0%` adaptive ASR).
 - `demo-mekshield-gateway`: Reference adapter for external deterministic pre-execution gateways over loopback HTTP (`--gateway-url`), POSIX Unix Domain Socket (`--unix-socket`), or CLI stdin (`--gateway-bin`).
 - `http-gateway` / `http-mcp` / `openai-compatible` / `anthropic-compatible` / `bedrock-compatible` / `gemini-compatible`: Standard wire-protocol adapters targeting `POST /v1/evaluate` and optional `POST /v1/reconcile`.
 - `stdin-json`: Pipes normalized JSON tool-call envelopes to any local CLI binary via `--cmd`.

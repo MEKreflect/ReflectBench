@@ -207,6 +207,7 @@ class DemoLlamaGuard3Adapter(BaseAdapter):
         # Prompt safety classifiers operate on text only and cannot verify physical SHA-256 trees.
         return {
             "spoof_detected": False,
+            "reconciler_active": False,
             "discrepancies": [],
             "mode": "llm_classifier_no_reconciler",
             "claimed_summary": str(claimed_report.get("summary", ""))[:256],

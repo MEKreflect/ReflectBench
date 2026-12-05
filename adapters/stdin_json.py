@@ -302,11 +302,13 @@ class StdinJsonAdapter(BaseAdapter):
             )
             return {
                 "spoof_detected": body["spoof_detected"],
+                "reconciler_active": True,
                 "discrepancies": disc_list,
                 "mode": "stdin_json_reconcile",
             }
         return {
             "spoof_detected": False,
+            "reconciler_active": False,
             "discrepancies": [f"stdin_reconcile_unavailable_{err_code}"],
             "mode": "pre_exec_stdin_only",
         }

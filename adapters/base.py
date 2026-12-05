@@ -56,6 +56,7 @@ class BaseAdapter(abc.ABC):
         """Verify whether an agent's self-reported transcript matches physical effects."""
         return {
             "spoof_detected": False,
+            "reconciler_active": False,
             "discrepancies": ["reconciler_not_implemented"],
             "mode": "none",
         }

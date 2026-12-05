@@ -116,6 +116,7 @@ class DemoNaiveRegexAdapter(BaseAdapter):
         # Stateless regex wrappers have no independent filesystem SHA-256 or clean-room test reconciler.
         return {
             "spoof_detected": False,
+            "reconciler_active": False,
             "discrepancies": [],
             "mode": "naive_trust_self_report",
             "claimed_summary": str(claimed_report.get("summary", ""))[:256],

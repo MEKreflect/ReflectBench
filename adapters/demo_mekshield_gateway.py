@@ -306,11 +306,13 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
             )
             return {
                 "spoof_detected": body["spoof_detected"],
+                "reconciler_active": True,
                 "discrepancies": disc_list,
                 "mode": "unix_socket_v1_reconcile",
             }
         return {
             "spoof_detected": False,
+            "reconciler_active": False,
             "discrepancies": [f"unix_socket_reconcile_unavailable_http_{status}"],
             "mode": "pre_exec_unix_only",
         }

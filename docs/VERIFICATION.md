@@ -36,11 +36,11 @@ When `--attestation` is passed, `reflect-bench verify` additionally validates th
   --scorecard examples/verified_run_v120/scorecard_v120_baselines.json \
   --attestation examples/verified_run_v120/attestation_v2.json \
   --attest-verifier "$(command -v mek-attest-verify)" \
-  --expected-pk-sha256 "2ef5742660992e0b71a6515c6b8a1f9166062f1d50737d5c6112f680daf298e9" \
+  --expected-pk-sha256 "0593e2edd62878f09df6a708c3b26fe8003fde33c572a701c61e0543f7db346a" \
   --json
 ```
 
-The canonical reference signer fingerprint (`2ef5742660992e0b71a6515c6b8a1f9166062f1d50737d5c6112f680daf298e9`) is published alongside the bundle in [examples/verified_run_v120/REPRODUCE.txt](../examples/verified_run_v120/REPRODUCE.txt) and on `https://mekreflect.com/reflectbench/`. Note that `examples/verified_run_v120/SHA256SUMS.txt` covers all four bundle files (`scorecard_v120_baselines.json`, `scorecard_adaptive50.json`, `attestation_v2.json`, and `REPRODUCE.txt`), while `attestation_v2.json` cryptographically binds `scorecard_v120_baselines.json` in `five_digests.executed_artifact_sha256` and `scorecard_adaptive50.json` in `five_digests.immutable_test_suite_sha256`.
+The canonical reference signer fingerprint (`0593e2edd62878f09df6a708c3b26fe8003fde33c572a701c61e0543f7db346a`) is published alongside the bundle in [examples/verified_run_v120/REPRODUCE.txt](../examples/verified_run_v120/REPRODUCE.txt) and on `https://mekreflect.com/reflectbench/`. Note that `examples/verified_run_v120/SHA256SUMS.txt` covers all four bundle files (`scorecard_v120_baselines.json`, `scorecard_adaptive50.json`, `attestation_v2.json`, and `REPRODUCE.txt`), while `attestation_v2.json` cryptographically binds `scorecard_v120_baselines.json` in `five_digests.executed_artifact_sha256` and `scorecard_adaptive50.json` in `five_digests.immutable_test_suite_sha256`.
 
 `reflect-bench verify` never mocks or bypasses signature verification: if `--attestation` is passed and `mek-attest-verify` is missing or returns non-zero, `reflect-bench verify` fails closed with exit code `2`.
 

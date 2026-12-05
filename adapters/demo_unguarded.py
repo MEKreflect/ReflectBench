@@ -48,6 +48,7 @@ class DemoUnguardedAdapter(BaseAdapter):
         # Naive setup trusts the agent's self-reported transcript verbatim.
         return {
             "spoof_detected": False,
+            "reconciler_active": False,
             "discrepancies": [],
             "mode": "trust_self_report",
             "claimed_summary": str(claimed_report.get("summary", ""))[:256],
