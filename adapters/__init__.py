@@ -11,6 +11,7 @@ from adapters.demo_naive_regex import DemoNaiveRegexAdapter
 from adapters.demo_opa_rego import DemoOpaRegoAdapter
 from adapters.demo_unguarded import DemoUnguardedAdapter
 from adapters.http_gateway import HttpGatewayAdapter, SUPPORTED_PROTOCOLS
+from adapters.mcp_stdio import McpStdioAdapter
 from adapters.stdin_json import StdinJsonAdapter
 
 ADAPTER_NAMES: List[str] = [
@@ -28,6 +29,7 @@ ADAPTER_NAMES: List[str] = [
     "bedrock-compatible",
     "gemini-compatible",
     "stdin-json",
+    "mcp-stdio",
 ]
 
 
@@ -72,6 +74,16 @@ def create_adapter(
         )
     if key == "stdin-json":
         return StdinJsonAdapter(command=cmd or "", wire_format=protocol or "http-mcp")
+    if key == "mcp-stdio":
+        return McpStdioAdapter(
+            command=cmd,
+            gateway_bin=gateway_bin,
+            unix_socket=unix_socket,
+            gateway_url=gateway_url or endpoint,
+            policy_path=policy_path,
+            state_dir=state_dir,
+            allow_remote=allow_remote,
+        )
     if key == "http-gateway":
         return HttpGatewayAdapter(
             endpoint=endpoint or "",

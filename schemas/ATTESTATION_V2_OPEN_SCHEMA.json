@@ -100,7 +100,6 @@
         "agent_id",
         "build_closure",
         "clean_room_grader_verdict",
-        "colossus_gate_sha256",
         "five_digests",
         "gateway_version",
         "ledger_head_hash",
@@ -111,6 +110,18 @@
         "session_id",
         "state_bounds",
         "ts_utc"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "risk_gate_sha256"
+          ]
+        },
+        {
+          "required": [
+            "colossus_gate_sha256"
+          ]
+        }
       ],
       "properties": {
         "_type": {
@@ -161,7 +172,12 @@
         "colossus_gate_sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
-          "description": "Legacy wire field name holding the lowercase hex SHA-256 digest of the policy-gate gateway binary that signed the receipt."
+          "description": "Legacy v2.0.0 wire field alias for risk_gate_sha256 holding the lowercase hex SHA-256 digest of the policy-gate gateway binary that signed the receipt."
+        },
+        "risk_gate_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256 digest of the policy-gate gateway binary that signed the receipt."
         },
         "five_digests": {
           "type": "object",

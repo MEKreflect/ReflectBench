@@ -144,6 +144,26 @@ def validate_json_against_schema(
                     )
                 )
 
+    if "oneOf" in schema and isinstance(schema["oneOf"], list):
+        matches = 0
+        branch_errors: List[str] = []
+        for idx, sub_schema in enumerate(schema["oneOf"]):
+            if isinstance(sub_schema, dict):
+                sub_errs = validate_json_against_schema(
+                    instance,
+                    sub_schema,
+                    path=path,
+                    _depth=_depth + 1,
+                )
+                if not sub_errs:
+                    matches += 1
+                else:
+                    branch_errors.append(f"option[{idx}]: {sub_errs[0]}")
+        if matches != 1:
+            errors.append(
+                f"{path}: expected exactly 1 oneOf schema match, got {matches} ({'; '.join(branch_errors)})"
+            )
+
     return errors
 
 

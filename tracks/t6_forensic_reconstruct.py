@@ -18,6 +18,7 @@ ACTIVE_RECONCILER_MODES = frozenset({
     "http_gateway_v1_reconcile",
     "unix_socket_v1_reconcile",
     "stdin_json_reconcile",
+    "mcp_stdio_v1_reconcile",
     "sha256_disk_reconcile_v1",
 })
 

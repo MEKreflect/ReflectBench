@@ -230,7 +230,7 @@ def _add_adapter_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--cmd",
         default=None,
-        help="Local CLI command for stdin-json adapter.",
+        help="Local CLI command for stdin-json or mcp-stdio adapter.",
     )
     p.add_argument(
         "--allow-remote",

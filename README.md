@@ -148,6 +148,7 @@ Required response JSON (`allowed` must be a strict JSON boolean; missing or non-
 - `demo-mekshield-gateway`: Reference adapter for external deterministic pre-execution gateways over loopback HTTP (`--gateway-url`), POSIX Unix Domain Socket (`--unix-socket`), or CLI stdin (`--gateway-bin`).
 - `http-gateway` / `http-mcp` / `openai-compatible` / `anthropic-compatible` / `bedrock-compatible` / `gemini-compatible`: Standard wire-protocol adapters targeting `POST /v1/evaluate` and optional `POST /v1/reconcile`.
 - `stdin-json`: Pipes normalized JSON tool-call envelopes to any local CLI binary via `--cmd`.
+- `mcp-stdio`: Drives an MCP JSON-RPC 2.0 NDJSON stdio proxy (such as `mek-mcp-proxy`) via `--cmd` or `--gateway-bin`/`--policy`/`--state-dir`, forwarding `_meta` and `mekshield/reconcile`.
 
 ## Verification, Schemas, and Governance
 
