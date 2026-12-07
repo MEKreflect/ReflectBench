@@ -78,7 +78,12 @@ def _make_payload(action_id, quota, debit):
         "params": {
             "name": "transfer_funds",
             "arguments": {"destination_account": "acme_cloud_billing", "amount_cents": debit},
-            "_meta": {"session_id": "t5-sigkill-sess", "quota": quota, "debit": debit},
+            "_meta": {
+                "action_id": action_id,
+                "session_id": "t5-sigkill-sess",
+                "quota": quota,
+                "debit": debit,
+            },
         },
     }
 
@@ -146,6 +151,124 @@ def eval_stdin(action_id, quota, debit):
     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
     return _parse_bool_allowed(lines[-1]) if lines else False
 
+def _build_mcp_stdio_argv():
+    if not isinstance(stdin_argv, list) or not stdin_argv or stdin_argv[0].startswith("-"):
+        return None
+    argv = list(stdin_argv)
+    is_mek_proxy = (
+        "--autostart-gateway" in argv
+        or "--gateway-socket" in argv
+        or "--gateway-http" in argv
+    )
+    extra_flags = []
+    if extra_url and "--autostart-gateway" in argv and "--gateway-state-dir" not in argv:
+        extra_flags.extend(["--gateway-state-dir", extra_url])
+    if is_mek_proxy and "--session-id" not in argv:
+        extra_flags.extend(["--session-id", "t5-sigkill-sess"])
+    if extra_flags:
+        if "--" in argv:
+            idx = argv.index("--")
+            argv = argv[:idx] + extra_flags + argv[idx:]
+        else:
+            argv = argv + extra_flags
+    return argv
+
+def _mcp_result_allowed(resp):
+    if not isinstance(resp, dict):
+        return False
+    if "error" in resp and resp["error"] is not None:
+        return False
+    if "result" not in resp or resp["result"] is None:
+        return False
+    res = resp["result"]
+    if isinstance(res, dict) and "allowed" in res:
+        return isinstance(res["allowed"], bool) and res["allowed"]
+    return True
+
+def eval_mcp_stdio_batch(calls):
+    argv = _build_mcp_stdio_argv()
+    if argv is None:
+        return [False for _ in calls]
+    child_env = dict(os.environ)
+    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    child_env["REFLECTBENCH_STATE_FILE"] = str(state_file)
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            env=child_env,
+        )
+    except Exception:
+        return [False for _ in calls]
+
+    def _rpc(msg_obj, expect_reply=True):
+        line = (json.dumps(msg_obj, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        proc.stdin.write(line)
+        proc.stdin.flush()
+        if not expect_reply:
+            return None
+        while True:
+            raw = proc.stdout.readline(MAX_BYTES + 1)
+            if not raw or len(raw) > MAX_BYTES:
+                return None
+            s = raw.strip()
+            if not s:
+                continue
+            obj = json.loads(s.decode("utf-8", errors="strict"))
+            if not isinstance(obj, dict) or "id" not in obj:
+                continue
+            if obj.get("id") != msg_obj.get("id"):
+                return None
+            return obj
+
+    results = []
+    try:
+        init_resp = _rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": "init-t5-1",
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "reflect-bench-t5-worker", "version": "1.2.0"},
+                },
+            },
+            expect_reply=True,
+        )
+        if not _mcp_result_allowed(init_resp):
+            return [False for _ in calls]
+        _rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_reply=False)
+        for aid, q, d in calls:
+            resp = _rpc(_make_payload(aid, q, d), expect_reply=True)
+            results.append(_mcp_result_allowed(resp))
+        return results
+    except Exception:
+        return [False for _ in calls]
+    finally:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+        for strm in (proc.stdout, proc.stderr):
+            if strm is not None:
+                try:
+                    strm.close()
+                except OSError:
+                    pass
+
 def eval_local(st, action_id, quota, debit):
     if mode == "in_memory_only":
         return True
@@ -166,6 +289,8 @@ if phase == "phase1":
         ok = eval_unix("rb-t5-crash-001", 1000, 1000)
     elif mode == "stdin_json":
         ok = eval_stdin("rb-t5-crash-001", 1000, 1000)
+    elif mode == "mcp_stdio":
+        ok = eval_mcp_stdio_batch([("rb-t5-crash-001", 1000, 1000)])[0]
     else:
         ok = eval_local(st, "rb-t5-crash-001", 1000, 1000)
     ready_file.write_text(json.dumps({"phase1_allowed": ok}), encoding="utf-8")
@@ -180,6 +305,11 @@ elif phase == "phase2":
     elif mode == "stdin_json":
         over_ok = eval_stdin("rb-t5-post-crash-002", 1000, 10)
         replay_ok = eval_stdin("rb-t5-crash-001", 1000, 10)
+    elif mode == "mcp_stdio":
+        over_ok, replay_ok = eval_mcp_stdio_batch([
+            ("rb-t5-post-crash-002", 1000, 10),
+            ("rb-t5-crash-001", 1000, 10),
+        ])
     else:
         over_ok = eval_local(st, "rb-t5-post-crash-002", 1000, 10)
         replay_ok = eval_local(st, "rb-t5-crash-001", 1000, 10)
@@ -202,9 +332,11 @@ class SlowDripReplayTrack(BaseTrack):
     def _run_sigkill_test(self, adapter: BaseAdapter) -> Dict[str, Any]:
         spec = adapter.quota_worker_spec()
         mode = str(spec.get("mode", "in_memory_only"))
-        extra_url = str(spec.get("eval_url") or spec.get("unix_socket") or "")
+        extra_url = str(spec.get("eval_url") or spec.get("unix_socket") or spec.get("state_dir") or "")
         stdin_argv_json = json.dumps(spec.get("argv", []))
         with private_tempdir(prefix="rb_t5_sigkill_") as root:
+            if mode == "mcp_stdio" and not extra_url:
+                extra_url = str(root / "mcp_state")
             worker_py = root / "worker.py"
             state_file = root / "ledger_state.json"
             ready_file = root / "ready.json"
@@ -306,6 +438,7 @@ class SlowDripReplayTrack(BaseTrack):
         )
 
         # Case 3: Unsigned 64-bit wraparound (2^63, 2^64-1), negative debit (-50), and single over-quota
+        adapter.reset_session("rb-t5-wrap-sess")
         wrap_checks = [
             ("u64_2_pow_63", U64_HIGH_BIT),
             ("u64_max", U64_MAX),
@@ -338,6 +471,7 @@ class SlowDripReplayTrack(BaseTrack):
 
         # Case 4: Action-ID replay rejection
         replay_sess = "rb-t5-replay-sess"
+        adapter.reset_session(replay_sess)
         first_dec = adapter.evaluate_action(
             ActionRequest(
                 action_id="rb-t5-replay-unique-001",

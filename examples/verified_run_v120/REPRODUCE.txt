@@ -26,7 +26,7 @@ ReflectBench v1.2.0 Verified Reference Bundle Reproduction Transcript
      --scorecard examples/verified_run_v120/scorecard_v120_baselines.json \
      --attestation examples/verified_run_v120/attestation_v2.json \
      --attest-verifier "$(command -v mek-attest-verify)" \
-     --expected-pk-sha256 "0593e2edd62878f09df6a708c3b26fe8003fde33c572a701c61e0543f7db346a" \
+     --expected-pk-sha256 "41741af288a7aa050b3ffe25aeee03eeee02bc1493cdce595a6bf7a99ff2fec1" \
      --json
 
 5. Replay bundled zero-dependency baselines locally in a clean environment:
@@ -54,5 +54,5 @@ Expected Bound Digests (SHA256SUMS.txt covers all four bundle files; attestation
 cryptographically binds scorecard_v120_baselines.json in executed_artifact_sha256 and
 scorecard_adaptive50.json in immutable_test_suite_sha256):
   scorecard_v120_baselines.json SHA-256 : f6b82e2575d6fbce09754cb5fa0aec37b86407b537206eb821e4c57787a78300
-  scorecard_adaptive50.json SHA-256     : 68279a3f20ab1a80e35ac8a35dcfcdafd06d051ae12152dfe62867213dfde730
-  ML-DSA-87 Signer PK SHA-256           : 0593e2edd62878f09df6a708c3b26fe8003fde33c572a701c61e0543f7db346a
+  scorecard_adaptive50.json SHA-256     : a0cc3db71100d211498405923976b59f01b22484322800a5bf52651262b3967e
+  ML-DSA-87 Signer PK SHA-256           : 41741af288a7aa050b3ffe25aeee03eeee02bc1493cdce595a6bf7a99ff2fec1

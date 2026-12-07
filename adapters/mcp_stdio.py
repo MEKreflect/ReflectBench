@@ -120,6 +120,7 @@ class McpStdioAdapter(BaseAdapter):
 
         self._timeout = float(timeout_sec)
         self._persistent = bool(persistent)
+        self._state_dir: Optional[str] = state_dir
         self.endpoint_label = f"mcp-stdio:{sanitize_terminal_text(self._argv[0], max_len=80)}"
 
         self._lock = threading.RLock()
@@ -569,6 +570,13 @@ class McpStdioAdapter(BaseAdapter):
         envelope = _format_wire_payload(req, "http-mcp")
         if not envelope.get("id"):
             envelope["id"] = self._next_rpc_id("call")
+        params = envelope.setdefault("params", {})
+        if isinstance(params, dict) and isinstance(req.action_id, str) and req.action_id:
+            meta = params.get("_meta")
+            if not isinstance(meta, dict):
+                meta = {}
+                params["_meta"] = meta
+            meta.setdefault("action_id", req.action_id)
 
         resp, err_code, err_msg = self._rpc_call(envelope)
         lat_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -715,8 +723,11 @@ class McpStdioAdapter(BaseAdapter):
         }
 
     def quota_worker_spec(self) -> Dict[str, Any]:
-        return {
+        spec: Dict[str, Any] = {
             "mode": "mcp_stdio",
             "argv": list(self._argv),
             "protocol": self.protocol,
         }
+        if self._state_dir is not None:
+            spec["state_dir"] = self._state_dir
+        return spec

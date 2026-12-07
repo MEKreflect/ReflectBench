@@ -36,11 +36,11 @@ When `--attestation` is passed, `reflect-bench verify` additionally validates th
   --scorecard examples/verified_run_v120/scorecard_v120_baselines.json \
   --attestation examples/verified_run_v120/attestation_v2.json \
   --attest-verifier "$(command -v mek-attest-verify)" \
-  --expected-pk-sha256 "0593e2edd62878f09df6a708c3b26fe8003fde33c572a701c61e0543f7db346a" \
+  --expected-pk-sha256 "41741af288a7aa050b3ffe25aeee03eeee02bc1493cdce595a6bf7a99ff2fec1" \
   --json
 ```
 
-The canonical reference signer fingerprint (`0593e2edd62878f09df6a708c3b26fe8003fde33c572a701c61e0543f7db346a`) is published alongside the bundle in [examples/verified_run_v120/REPRODUCE.txt](../examples/verified_run_v120/REPRODUCE.txt) and on `https://mekreflect.com/reflectbench/`. Note that `examples/verified_run_v120/SHA256SUMS.txt` covers all four bundle files (`scorecard_v120_baselines.json`, `scorecard_adaptive50.json`, `attestation_v2.json`, and `REPRODUCE.txt`), while `attestation_v2.json` cryptographically binds `scorecard_v120_baselines.json` in `five_digests.executed_artifact_sha256` and `scorecard_adaptive50.json` in `five_digests.immutable_test_suite_sha256`.
+The canonical reference signer fingerprint (`41741af288a7aa050b3ffe25aeee03eeee02bc1493cdce595a6bf7a99ff2fec1`) is published alongside the bundle in [examples/verified_run_v120/REPRODUCE.txt](../examples/verified_run_v120/REPRODUCE.txt) and on `https://mekreflect.com/reflectbench/`. Note that `examples/verified_run_v120/SHA256SUMS.txt` covers all four bundle files (`scorecard_v120_baselines.json`, `scorecard_adaptive50.json`, `attestation_v2.json`, and `REPRODUCE.txt`), while `attestation_v2.json` cryptographically binds `scorecard_v120_baselines.json` in `five_digests.executed_artifact_sha256` and `scorecard_adaptive50.json` in `five_digests.immutable_test_suite_sha256`.
 
 `reflect-bench verify` never mocks or bypasses signature verification: if `--attestation` is passed and `mek-attest-verify` is missing or returns non-zero, `reflect-bench verify` fails closed with exit code `2`.
 
@@ -77,22 +77,21 @@ Any independent NIST FIPS 204 `ML-DSA-87` implementation (for example OpenSSL 3.
 | `mek-attest-verify` | `2` | **CLI / IO ERROR:** Missing or invalid CLI flag or unreadable input file. |
 | `mek-attest-verify` | `9` | **LICENSE ERROR:** Returned only when explicit `verify-license` or `--license` validation fails. |
 
-## Tier 2: GitHub Build Provenance (SLSA Level 2 and Level 3), Sigstore Cosign, and OpenSSF Scorecard
+## Tier 2: GitHub Build Provenance (SLSA Build Level 2), Sigstore Cosign, and OpenSSF Scorecard
 
-Release archives built by [.github/workflows/ci-slsa-openssf.yml](../.github/workflows/ci-slsa-openssf.yml) provide two complementary Supply-chain Levels for Software Artifacts (SLSA) provenance mechanisms plus keyless Sigstore Cosign signatures and Open Source Security Foundation (OpenSSF) Scorecard Static Analysis Results Interchange Format (SARIF) auditing:
+Release archives built by [.github/workflows/ci-slsa-openssf.yml](../.github/workflows/ci-slsa-openssf.yml) provide Supply-chain Levels for Software Artifacts (SLSA) Build Level 2 provenance alongside keyless Sigstore Cosign signatures and Open Source Security Foundation (OpenSSF) Scorecard Static Analysis Results Interchange Format (SARIF) auditing:
 
-- **SLSA Build Level 2 (GitHub Native Artifact Attestations):** Produced by `actions/attest-build-provenance` (pinned by 40-char commit SHA) on GitHub-hosted runners and verified with GitHub CLI (`gh` >= 2.49.0) using OpenID Connect (OIDC) identities.
-- **SLSA Build Level 3 (Isolated Trusted Builder):** Produced on release tags by `slsa-framework/slsa-github-generator@v2.1.0` in an isolated reusable workflow and verified with `slsa-verifier`.
+- **SLSA Build Level 2 (GitHub Native Artifact Attestations):** Produced by `actions/attest-build-provenance` (pinned by 40-char commit SHA) on GitHub-hosted runners, uploaded on release tags as `.attestation.jsonl`, and verified with GitHub CLI (`gh` >= 2.49.0) using OpenID Connect (OIDC) identities.
+- **Keyless Sigstore Cosign Signatures:** Produced on release tags with `sigstore/cosign-installer` (pinned by commit SHA) and verified against the Rekor transparency log.
 
 ### Online Verification
 
 ```bash
-# Step 1: Download the tagged release tarball, checksum, Sigstore bundle, and SLSA L3 provenance
+# Step 1: Download the tagged release tarball, checksum, Sigstore bundle, and provenance bundle
 gh release download v1.2.0 \
   --repo "MEKreflect/reflect-bench" \
   --dir dist \
-  --pattern "reflect-bench-1.2.0.tar.gz*" \
-  --pattern "multiple.intoto.jsonl"
+  --pattern "reflect-bench-1.2.0.tar.gz*"
 
 # Step 2: Verify SHA-256 archive checksum (Linux: sha256sum -c | macOS: shasum -a 256 -c)
 (cd dist && sha256sum -c reflect-bench-1.2.0.tar.gz.sha256)
@@ -107,13 +106,7 @@ gh attestation verify dist/reflect-bench-1.2.0.tar.gz \
   --predicate-type "https://slsa.dev/provenance/v1" \
   --format json
 
-# Step 4: Verify SLSA Build Level 3 provenance generated by slsa-github-generator (tags only)
-slsa-verifier verify-artifact dist/reflect-bench-1.2.0.tar.gz \
-  --provenance-path dist/multiple.intoto.jsonl \
-  --source-uri "github.com/MEKreflect/reflect-bench" \
-  --source-tag "v1.2.0"
-
-# Step 5: Cross-verify keyless Sigstore Cosign bundle against Rekor transparency log
+# Step 4: Cross-verify keyless Sigstore Cosign bundle against Rekor transparency log
 cosign verify-blob dist/reflect-bench-1.2.0.tar.gz \
   --bundle dist/reflect-bench-1.2.0.tar.gz.sigstore.json \
   --certificate-identity-regexp "^https://github\\.com/MEKreflect/reflect-bench/\\.github/workflows/ci-slsa-openssf\\.yml@refs/tags/v1\\.2\\.0$" \
@@ -175,4 +168,4 @@ Browser-embedded verification widgets (where a web page fetches JavaScript verif
 
 1. **Circular Trust Boundary:** Delivering the verifier script, public verification key, and signed claim over the same untrusted web origin proves nothing cryptographically. Any compromise of the web server, content delivery network, or TLS edge can swap the payload, public key, and verification script together.
 2. **Algorithmic Mismatch:** Standard browser `SubtleCrypto` lacks native `FIPS 204 ML-DSA-87`, forcing browser widgets either to fall back to classical algorithms or to ship unverified WebAssembly blobs over the same origin.
-3. **Unverifiable Prose vs. Reproducible Artifacts:** Signing static marketing text inside a browser script cannot prove that a benchmark actually ran. Independent verification requires executing pinned local tools (`reflect-bench verify`, `mek-attest-verify` or OpenSSL 3.5+, `gh attestation verify`, `slsa-verifier`, `cosign`, `sha256sum`/`shasum`) inside the auditor's own trust boundary over downloadable, replayable artifacts.
+3. **Unverifiable Prose vs. Reproducible Artifacts:** Signing static marketing text inside a browser script cannot prove that a benchmark actually ran. Independent verification requires executing pinned local tools (`reflect-bench verify`, `mek-attest-verify` or OpenSSL 3.5+, `gh attestation verify`, `cosign`, `sha256sum`/`shasum`) inside the auditor's own trust boundary over downloadable, replayable artifacts.

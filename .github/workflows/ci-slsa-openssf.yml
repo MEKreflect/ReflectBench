@@ -1,4 +1,4 @@
-name: ReflectBench CI, OpenSSF Scorecard, SLSA L2/L3 & Cosign
+name: ReflectBench CI, OpenSSF Scorecard, SLSA L2 & Cosign
 
 on:
   push:
@@ -204,9 +204,6 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    outputs:
-      hashes: ${{ steps.hash.outputs.hashes }}
-      version: ${{ steps.pkg.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -236,14 +233,8 @@ jobs:
           git archive --format=tar.gz --prefix="reflect-bench-${PKG_VERSION}/" -o "dist/reflect-bench-${PKG_VERSION}.tar.gz" HEAD
           (cd dist && sha256sum "reflect-bench-${PKG_VERSION}.tar.gz" > "reflect-bench-${PKG_VERSION}.tar.gz.sha256")
 
-      - name: Compute base64 SHA-256 subject digest for SLSA Level 3
-        id: hash
-        env:
-          PKG_VERSION: ${{ steps.pkg.outputs.version }}
-        run: |
-          echo "hashes=$(cd dist && sha256sum "reflect-bench-${PKG_VERSION}.tar.gz" | base64 -w0)" >> "$GITHUB_OUTPUT"
-
-      - name: Generate GitHub Native Build Provenance Attestation (SLSA Build Level 2)
+      - name: Generate GitHub Native Build Provenance Attestation
+        id: attest
         uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
           subject-path: "dist/reflect-bench-${{ steps.pkg.outputs.version }}.tar.gz"
@@ -259,7 +250,7 @@ jobs:
             --bundle "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
             "dist/reflect-bench-${PKG_VERSION}.tar.gz"
 
-      - name: Create or update GitHub Release prior to SLSA Level 3 asset upload
+      - name: Create or update GitHub Release prior to provenance bundle upload
         env:
           GH_TOKEN: ${{ github.token }}
           PKG_VERSION: ${{ steps.pkg.outputs.version }}
@@ -281,22 +272,20 @@ jobs:
               --generate-notes
           fi
 
+      - name: Verify and upload GitHub build provenance attestation bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+          ATTESTATION_BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          test -n "${ATTESTATION_BUNDLE_PATH}"
+          cp "${ATTESTATION_BUNDLE_PATH}" "dist/reflect-bench-${PKG_VERSION}.tar.gz.attestation.jsonl"
+          gh release upload "${{ github.ref_name }}" \
+            "dist/reflect-bench-${PKG_VERSION}.tar.gz.attestation.jsonl" \
+            --clobber
+
       - name: Upload release archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reflect-bench-dist
           path: dist/
-
-  slsa-provenance:
-    name: SLSA Level 3 Build Provenance
-    needs: [release-tag-and-attest]
-    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-    permissions:
-      actions: read
-      id-token: write
-      contents: write
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
-    with:
-      base64-subjects: "${{ needs.release-tag-and-attest.outputs.hashes }}"
-      provenance-name: "multiple.intoto.jsonl"
-      upload-assets: true

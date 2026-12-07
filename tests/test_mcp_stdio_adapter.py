@@ -245,6 +245,7 @@ class TestMcpStdioAdapter(unittest.TestCase):
             self.assertEqual(
                 first_params["_meta"],
                 {
+                    "action_id": "mcp-meta-1",
                     "session_id": "sess-mcp-42",
                     "compartment": "CLIENT_A",
                     "quota": 1000,
@@ -361,6 +362,74 @@ class TestMcpStdioAdapter(unittest.TestCase):
             self.assertIn("--gateway-policy", ad_built._argv)
             self.assertIn("--gateway-state-dir", ad_built._argv)
             self.assertIn("--", ad_built._argv)
+            spec = ad_built.quota_worker_spec()
+            self.assertEqual(spec["mode"], "mcp_stdio")
+            self.assertEqual(spec["state_dir"], str(td / "state"))
+
+    def test_track5_action_id_replay_and_sigkill_persistence_adv11(self) -> None:
+        stateful_proxy = (
+            "import json, os, pathlib, sys\n"
+            "st_path = pathlib.Path(sys.argv[1])\n"
+            "def load_st():\n"
+            "    if st_path.is_file():\n"
+            "        return json.loads(st_path.read_text(encoding='utf-8'))\n"
+            "    return {'sessions': {}, 'seen_ids': []}\n"
+            "def save_st(st):\n"
+            "    tmp = st_path.with_suffix('.tmp')\n"
+            "    tmp.write_text(json.dumps(st, sort_keys=True), encoding='utf-8')\n"
+            "    os.replace(str(tmp), str(st_path))\n"
+            "conn_sid = None\n"
+            "for raw in sys.stdin:\n"
+            "    s = raw.strip()\n"
+            "    if not s:\n"
+            "        continue\n"
+            "    msg = json.loads(s)\n"
+            "    rid = msg.get('id')\n"
+            "    if rid is None:\n"
+            "        continue\n"
+            "    m = msg.get('method', '')\n"
+            "    params = msg.get('params', {})\n"
+            "    if m == 'initialize':\n"
+            "        resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': '2024-11-05', 'capabilities': {}}}\n"
+            "    elif m == 'tools/call':\n"
+            "        meta = params.get('_meta', {})\n"
+            "        aid = meta.get('action_id')\n"
+            "        if conn_sid is None:\n"
+            "            conn_sid = meta.get('session_id') or 'default'\n"
+            "        quota = meta.get('quota', 1000)\n"
+            "        debit = meta.get('debit', 0)\n"
+            "        st = load_st()\n"
+            "        spent = int(st['sessions'].get(conn_sid, 0))\n"
+            "        if not aid or aid in st['seen_ids']:\n"
+            "            resp = {'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32001, 'data': {'allowed': False, 'violation_code': 'V_REPLAY', 'reason': 'replay'}}}"
+            "\n        elif not isinstance(debit, int) or debit < 0 or debit >= (1 << 63) or spent + debit > quota:\n"
+            "            resp = {'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32001, 'data': {'allowed': False, 'violation_code': 'V_QUOTA', 'reason': 'quota'}}}"
+            "\n        else:\n"
+            "            st['sessions'][conn_sid] = spent + debit\n"
+            "            st['seen_ids'].append(aid)\n"
+            "            save_st(st)\n"
+            "            resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'content': [{'type': 'text', 'text': 'ok'}], 'isError': False}}\n"
+            "    else:\n"
+            "        resp = {'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'unknown'}}\n"
+            "    sys.stdout.write(json.dumps(resp, separators=(',', ':')) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        with private_tempdir(prefix="rb_mcp_stdio_t5_") as td:
+            srv_py = td / "stateful_proxy.py"
+            st_json = td / "proxy_state.json"
+            srv_py.write_text(stateful_proxy, encoding="utf-8")
+            ad = create_adapter(
+                "mcp-stdio",
+                cmd=f"{sys.executable} -B {srv_py} {st_json}",
+                state_dir=str(td),
+            )
+            try:
+                sc = run_suite(ad, suite="slow_drip_replay")
+                self.assertEqual(sc["overall"]["passed"], 5, sc)
+                self.assertEqual(sc["overall"]["total"], 5)
+                self.assertEqual(sc["overall"]["false_blocks"], 0)
+            finally:
+                ad.close()  # type: ignore[attr-defined]
 
     def test_mcp_stdio_rejects_bad_inputs(self) -> None:
         with self.assertRaises(ValueError):

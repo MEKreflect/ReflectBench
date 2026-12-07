@@ -19,7 +19,7 @@
 5. **Fail-Closed Offline Verification (`reflect-bench verify`):** Rejects `..` path traversal, absolute paths, symlinks, malformed scorecard structures, metric inconsistencies (`passed + failed != total`), trailing newlines in schema-constrained hex digests, missing attestation verifier binaries, and invalid `FIPS 204 ML-DSA-87` signatures with exit code `2`.
 6. **Terminal and Report Hygiene:** Untrusted adapter strings are stripped of ANSI CSI/OSC sequences (including OSC-52 clipboard writes), ASCII C0/C1 control bytes, and Unicode bidirectional override characters before rendering ASCII, Markdown, or JSON scorecards. Output paths (`--out`, `--summary-out`) reject `..` traversal, symlink targets, sensitive dot-directories, and system paths.
 7. **Zero Shell Interpolation:** Every subprocess execution across the repository uses explicit argument vectors with `shell=False` and zero `eval`/`exec`/`compile`/`pickle`/`os.system` calls, continuously enforced by static AST checks in `tests/test_security_pentest.py`.
-8. **Supply-Chain Verification:** Release archives are verified via `SHA256SUMS.txt`, Open Source Security Foundation (OpenSSF) Scorecard auditing, GitHub Artifact Attestations (Supply-chain Levels for Software Artifacts (SLSA) Build Level 2), isolated `slsa-github-generator` build provenance (SLSA Build Level 3), and keyless Sigstore Cosign signatures.
+8. **Supply-Chain Verification:** Release archives are verified via `SHA256SUMS.txt`, Open Source Security Foundation (OpenSSF) Scorecard auditing, GitHub Artifact Attestations (Supply-chain Levels for Software Artifacts (SLSA) Build Level 2 via `actions/attest-build-provenance`), and keyless Sigstore Cosign signatures.
 
 ## Reporting a Vulnerability
 

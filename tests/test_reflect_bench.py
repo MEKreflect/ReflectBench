@@ -57,7 +57,10 @@ class TestVersionAndParity(unittest.TestCase):
         self.assertEqual(proc.stdout.strip(), f"reflect-bench {__version__}")
 
         readme_first_line = (REPO_ROOT / "README.md").read_text(encoding="utf-8").splitlines()[0].strip()
-        self.assertEqual(readme_first_line, f"# ReflectBench v{__version__}")
+        self.assertEqual(
+            readme_first_line,
+            f"# ReflectBench (Agent Security, Policy, and Receipt Verification Suite) v{__version__}",
+        )
 
         major_minor = ".".join(__version__.split(".")[:2])
         security_txt = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")

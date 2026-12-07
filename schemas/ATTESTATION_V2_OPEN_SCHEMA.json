@@ -106,22 +106,11 @@
         "ledger_seq",
         "policy_sha256",
         "predicateType",
+        "risk_gate_sha256",
         "schema",
         "session_id",
         "state_bounds",
         "ts_utc"
-      ],
-      "oneOf": [
-        {
-          "required": [
-            "risk_gate_sha256"
-          ]
-        },
-        {
-          "required": [
-            "colossus_gate_sha256"
-          ]
-        }
       ],
       "properties": {
         "_type": {
@@ -168,11 +157,6 @@
               "description": "Whether grading verified physical artifacts independently of agent self-reported transcripts."
             }
           }
-        },
-        "colossus_gate_sha256": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
-          "description": "Legacy v2.0.0 wire field alias for risk_gate_sha256 holding the lowercase hex SHA-256 digest of the policy-gate gateway binary that signed the receipt."
         },
         "risk_gate_sha256": {
           "type": "string",

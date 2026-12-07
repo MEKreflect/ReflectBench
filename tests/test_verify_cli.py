@@ -199,28 +199,24 @@ class TestVerifySubcommand(unittest.TestCase):
         sch = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
         base_att = json.loads((EXAMPLE_DIR / "attestation_v2.json").read_text(encoding="utf-8"))
 
-        # Legacy example with colossus_gate_sha256 validates cleanly
+        # Canonical receipt using risk_gate_sha256 validates cleanly
+        self.assertIn("risk_gate_sha256", base_att["statement"])
         self.assertEqual(validate_json_against_schema(base_att, sch), [])
+        gate_digest = base_att["statement"]["risk_gate_sha256"]
 
-        # New Wave 1 receipt using risk_gate_sha256 validates cleanly
-        new_att = json.loads(json.dumps(base_att))
-        gate_digest = new_att["statement"].pop("colossus_gate_sha256")
-        new_att["statement"]["risk_gate_sha256"] = gate_digest
-        self.assertEqual(validate_json_against_schema(new_att, sch), [])
-
-        # Missing both risk_gate_sha256 and colossus_gate_sha256 must fail closed
-        missing_att = json.loads(json.dumps(new_att))
+        # Missing risk_gate_sha256 must fail closed
+        missing_att = json.loads(json.dumps(base_att))
         del missing_att["statement"]["risk_gate_sha256"]
         self.assertTrue(len(validate_json_against_schema(missing_att, sch)) > 0)
 
-        # Both present simultaneously violates oneOf and must fail closed
-        both_att = json.loads(json.dumps(new_att))
-        both_att["statement"]["colossus_gate_sha256"] = gate_digest
-        self.assertTrue(len(validate_json_against_schema(both_att, sch)) > 0)
+        # Unknown gate property violates additionalProperties: false and must fail closed
+        extra_att = json.loads(json.dumps(base_att))
+        extra_att["statement"]["legacy_gate_sha256"] = gate_digest
+        self.assertTrue(len(validate_json_against_schema(extra_att, sch)) > 0)
 
         # Malformed risk_gate_sha256 (wrong length, uppercase, trailing newline) must fail closed
         for bad_hash in ("a" * 63, "A" * 64, "a" * 64 + "\n", 12345):
-            bad_att = json.loads(json.dumps(new_att))
+            bad_att = json.loads(json.dumps(base_att))
             bad_att["statement"]["risk_gate_sha256"] = bad_hash
             self.assertTrue(
                 len(validate_json_against_schema(bad_att, sch)) > 0,
