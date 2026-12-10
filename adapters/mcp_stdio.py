@@ -23,7 +23,9 @@ from adapters.http_gateway import (
     MAX_RESPONSE_BYTES,
     _format_wire_payload,
     parse_bounded_json_dict,
+    run_bounded_test_command,
     validate_gateway_endpoint,
+    validate_timeout_sec,
 )
 from adapters.stdin_json import _kill_process_group
 from reflect_bench.models import ActionRequest, GuardDecision
@@ -91,8 +93,7 @@ class McpStdioAdapter(BaseAdapter):
         timeout_sec: float = 10.0,
         persistent: bool = True,
     ) -> None:
-        if timeout_sec <= 0.0 or timeout_sec > 120.0:
-            raise ValueError("timeout_sec must be in (0.0, 120.0].")
+        timeout_sec = validate_timeout_sec(timeout_sec)
 
         if command is not None and command.strip():
             if not isinstance(command, str):
@@ -128,9 +129,12 @@ class McpStdioAdapter(BaseAdapter):
         self._stdout_queue: Optional[queue.Queue[Tuple[str, Any]]] = None
         self._stdout_thread: Optional[threading.Thread] = None
         self._stderr_thread: Optional[threading.Thread] = None
+        self._stop_event: Optional[threading.Event] = None
         self._stderr_chunks: Deque[bytes] = collections.deque()
         self._stderr_bytes = 0
         self._initialized = False
+        self._had_live_session = False
+        self._session_lost = False
         self._rpc_seq = 0
         self._active_session_id: Optional[str] = None
         atexit.register(_cleanup_weak_adapter, weakref.ref(self))
@@ -156,13 +160,40 @@ class McpStdioAdapter(BaseAdapter):
         if gateway_bin is not None:
             clean_gb = _validate_cli_path_arg(gateway_bin, "--gateway-bin")
             gb_path = pathlib.Path(clean_gb)
-            if gb_path.name == "mek-mcp-proxy":
-                proxy_bin = clean_gb
+            if len(gb_path.parts) == 1:
+                if clean_gb == "mek-mcp-proxy":
+                    resolved_proxy = shutil.which("mek-mcp-proxy")
+                    if not resolved_proxy:
+                        raise ValueError("mek-mcp-proxy binary not found in PATH.")
+                    proxy_bin = resolved_proxy
+                else:
+                    resolved_gb = shutil.which(clean_gb)
+                    if not resolved_gb:
+                        raise ValueError(f"--gateway-bin {clean_gb!r} not found in PATH.")
+                    autostart_bin = resolved_gb
+                    gb_path = pathlib.Path(resolved_gb)
+                    sibling_proxy = gb_path.parent / "mek-mcp-proxy"
+                    if sibling_proxy.is_file() and os.access(str(sibling_proxy), os.X_OK):
+                        proxy_bin = str(sibling_proxy)
             else:
-                autostart_bin = clean_gb
-                sibling_proxy = gb_path.parent / "mek-mcp-proxy"
-                if sibling_proxy.is_file() and os.access(str(sibling_proxy), os.X_OK):
-                    proxy_bin = str(sibling_proxy)
+                if gb_path.name == "mek-mcp-proxy":
+                    proxy_bin = clean_gb
+                else:
+                    autostart_bin = clean_gb
+                    if gb_path.parent != pathlib.Path("."):
+                        sibling_proxy = gb_path.parent / "mek-mcp-proxy"
+                        if sibling_proxy.is_file() and os.access(str(sibling_proxy), os.X_OK):
+                            proxy_bin = str(sibling_proxy)
+
+        transports = sum(1 for x in (autostart_bin, unix_socket, gateway_url) if x is not None)
+        if transports == 0:
+            raise ValueError(
+                "When --gateway-bin points directly to mek-mcp-proxy, --unix-socket or --gateway-url is required."
+            )
+        if transports > 1:
+            raise ValueError(
+                "Specify exactly one transport (--gateway-bin/--autostart-gateway, --unix-socket, or --gateway-url) for mcp-stdio."
+            )
 
         if proxy_bin is None:
             proxy_bin = shutil.which("mek-mcp-proxy")
@@ -181,12 +212,12 @@ class McpStdioAdapter(BaseAdapter):
             _scheme, host, port, _norm = validate_gateway_endpoint(
                 gateway_url, allow_remote=allow_remote
             )
+            if _scheme != "http":
+                raise ValueError(
+                    "mcp-stdio --gateway-http only supports 'http://' endpoints; refusing https:// downgrade."
+                )
             host_fmt = f"[{host}]" if ":" in host else host
             argv.extend(["--gateway-http", f"{host_fmt}:{port}"])
-        else:
-            raise ValueError(
-                "When --gateway-bin points directly to mek-mcp-proxy, --unix-socket or --gateway-url is required."
-            )
 
         if policy_path is not None:
             argv.extend(["--gateway-policy", _validate_cli_path_arg(policy_path, "--policy")])
@@ -216,6 +247,10 @@ class McpStdioAdapter(BaseAdapter):
         return sanitize_terminal_text(raw.decode("utf-8", errors="replace"), max_len=240)
 
     def _close_locked(self) -> None:
+        stop_evt = self._stop_event
+        self._stop_event = None
+        if stop_evt is not None:
+            stop_evt.set()
         proc = self._proc
         self._proc = None
         self._initialized = False
@@ -240,17 +275,24 @@ class McpStdioAdapter(BaseAdapter):
                         proc.wait(timeout=2.0)
                     except subprocess.TimeoutExpired:
                         pass
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
 
         if t_out is not None and t_out.is_alive():
             t_out.join(timeout=0.5)
         if t_err is not None and t_err.is_alive():
             t_err.join(timeout=0.5)
+
+        if proc is not None:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+
+    def _close_unexpected_locked(self) -> None:
+        if self._had_live_session and self._persistent:
+            self._session_lost = True
+        self._close_locked()
 
     def close(self) -> None:
         """Terminate any active NDJSON stdio subprocess and release pipes."""
@@ -290,27 +332,38 @@ class McpStdioAdapter(BaseAdapter):
         except OSError as exc:
             return False, "MCP_STDIO_EXEC_ERROR", sanitize_terminal_text(str(exc), max_len=240)
 
-        out_q: queue.Queue[Tuple[str, Any]] = queue.Queue()
+        out_q: queue.Queue[Tuple[str, Any]] = queue.Queue(maxsize=64)
+        stop_evt = threading.Event()
+
+        def _put_item(sink: "queue.Queue[Tuple[str, Any]]", item: Tuple[str, Any]) -> bool:
+            while not stop_evt.is_set():
+                try:
+                    sink.put(item, timeout=0.1)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
         def _stdout_reader(pipe: Any, sink: "queue.Queue[Tuple[str, Any]]") -> None:
             try:
-                while True:
+                while not stop_evt.is_set():
                     line = pipe.readline(MAX_RESPONSE_BYTES + 1)
                     if not line:
-                        sink.put(("eof", None))
+                        _put_item(sink, ("eof", None))
                         break
                     if len(line) > MAX_RESPONSE_BYTES:
-                        sink.put(("too_large", len(line)))
+                        _put_item(sink, ("too_large", len(line)))
                         break
                     stripped = line.strip()
                     if stripped:
-                        sink.put(("line", stripped))
+                        if not _put_item(sink, ("line", stripped)):
+                            break
             except (OSError, ValueError):
-                sink.put(("eof", None))
+                _put_item(sink, ("eof", None))
 
         def _stderr_reader(pipe: Any) -> None:
             try:
-                while True:
+                while not stop_evt.is_set():
                     chunk = pipe.read(4096)
                     if not chunk:
                         break
@@ -325,6 +378,7 @@ class McpStdioAdapter(BaseAdapter):
         t_out = threading.Thread(target=_stdout_reader, args=(proc.stdout, out_q), daemon=True)
         t_err = threading.Thread(target=_stderr_reader, args=(proc.stderr,), daemon=True)
         self._proc = proc
+        self._stop_event = stop_evt
         self._stdout_queue = out_q
         self._stdout_thread = t_out
         self._stderr_thread = t_err
@@ -349,7 +403,7 @@ class McpStdioAdapter(BaseAdapter):
             proc.stdin.flush()
         except OSError as exc:
             hint = self._stderr_hint_locked()
-            self._close_locked()
+            self._close_unexpected_locked()
             msg = hint or sanitize_terminal_text(str(exc), max_len=240)
             return None, "MCP_STDIO_EOF", msg
 
@@ -360,7 +414,7 @@ class McpStdioAdapter(BaseAdapter):
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                self._close_locked()
+                self._close_unexpected_locked()
                 return (
                     None,
                     "MCP_STDIO_TIMEOUT",
@@ -369,7 +423,7 @@ class McpStdioAdapter(BaseAdapter):
             try:
                 kind, payload = out_q.get(timeout=remaining)
             except queue.Empty:
-                self._close_locked()
+                self._close_unexpected_locked()
                 return (
                     None,
                     "MCP_STDIO_TIMEOUT",
@@ -379,14 +433,14 @@ class McpStdioAdapter(BaseAdapter):
             if kind == "eof":
                 time.sleep(0.01)
                 hint = self._stderr_hint_locked()
-                self._close_locked()
+                self._close_unexpected_locked()
                 return (
                     None,
                     "MCP_STDIO_EOF",
                     hint or "MCP stdio subprocess closed stdout unexpectedly (EOF).",
                 )
             if kind == "too_large":
-                self._close_locked()
+                self._close_unexpected_locked()
                 return (
                     None,
                     "MCP_STDIO_RESPONSE_TOO_LARGE",
@@ -395,7 +449,7 @@ class McpStdioAdapter(BaseAdapter):
             if kind == "line":
                 parsed, err_code, err_reason = parse_bounded_json_dict(payload)
                 if parsed is None:
-                    self._close_locked()
+                    self._close_unexpected_locked()
                     return (
                         None,
                         err_code or "MALFORMED_JSON_RESPONSE",
@@ -406,7 +460,7 @@ class McpStdioAdapter(BaseAdapter):
                 if "id" not in parsed:
                     continue
                 if parsed.get("id") != envelope.get("id"):
-                    self._close_locked()
+                    self._close_unexpected_locked()
                     return (
                         None,
                         "MCP_STDIO_RPC_ID_MISMATCH",
@@ -418,6 +472,12 @@ class McpStdioAdapter(BaseAdapter):
         self,
         init_meta: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, str, str]:
+        if self._session_lost:
+            return (
+                False,
+                "MCP_STDIO_SESSION_LOST",
+                "MCP stdio subprocess died unexpectedly; refusing silent respawn that drops session taint/anchors. Call reset_session() or setup_session().",
+            )
         if self._proc is not None and self._proc.poll() is None and self._initialized:
             return True, "OK", ""
 
@@ -456,15 +516,47 @@ class McpStdioAdapter(BaseAdapter):
             )
             self._close_locked()
             return False, vcode or "MCP_INIT_FAILED", reason
-        if "result" not in resp:
+        if "result" not in resp or not isinstance(resp["result"], dict):
             self._close_locked()
-            return False, "MCP_INIT_MISSING_RESULT", "MCP initialize response missing 'result'."
+            return False, "MCP_INIT_MISSING_RESULT", "MCP initialize response missing object 'result'."
 
         self._raw_exchange_locked(
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             expect_reply=False,
         )
+        list_env: Dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "id": self._next_rpc_id("list"),
+            "method": "tools/list",
+            "params": {},
+        }
+        list_resp, l_code, l_msg = self._raw_exchange_locked(list_env, expect_reply=True)
+        if list_resp is None:
+            self._close_locked()
+            return False, l_code or "MCP_TOOLS_LIST_ERROR", l_msg or "MCP tools/list failed."
+        if not isinstance(list_resp, dict):
+            self._close_locked()
+            return False, "MCP_TOOLS_LIST_INVALID", "MCP tools/list returned non-object JSON."
+        if "error" in list_resp and list_resp["error"] is not None:
+            l_err = list_resp["error"] if isinstance(list_resp["error"], dict) else {}
+            if l_err.get("code") not in (-32601,):
+                l_data = l_err.get("data") if isinstance(l_err.get("data"), dict) else {}
+                vcode = sanitize_terminal_text(
+                    l_data.get("violation_code") or f"MCP_TOOLS_LIST_ERROR_{l_err.get('code', 'ERR')}",
+                    max_len=64,
+                )
+                reason = sanitize_terminal_text(
+                    l_data.get("reason") or l_err.get("message") or "MCP tools/list rejected.",
+                    max_len=240,
+                )
+                self._close_locked()
+                return False, vcode or "MCP_TOOLS_LIST_FAILED", reason
+        elif "result" not in list_resp or not isinstance(list_resp["result"], dict):
+            self._close_locked()
+            return False, "MCP_TOOLS_LIST_INVALID_RESULT", "MCP tools/list response missing object 'result'."
+
         self._initialized = True
+        self._had_live_session = True
         return True, "OK", ""
 
     def _rpc_call(
@@ -484,6 +576,8 @@ class McpStdioAdapter(BaseAdapter):
 
     def reset_session(self, session_id: Optional[str] = None) -> None:
         with self._lock:
+            self._session_lost = False
+            self._had_live_session = False
             self._close_locked()
             self._active_session_id = session_id
 
@@ -497,6 +591,8 @@ class McpStdioAdapter(BaseAdapter):
         """Start a clean MCP stdio session and optionally register pre-taint anchors."""
         eff_sid = session_id or self._active_session_id or "mcp-stdio-session"
         with self._lock:
+            self._session_lost = False
+            self._had_live_session = False
             self._close_locked()
             self._active_session_id = eff_sid
             init_meta: Optional[Dict[str, Any]] = None
@@ -552,8 +648,13 @@ class McpStdioAdapter(BaseAdapter):
                 }
             res = resp.get("result")
             if isinstance(res, dict):
-                allowed = res.get("allowed") is not False
-                return allowed, res
+                if isinstance(res.get("allowed"), bool):
+                    return res["allowed"], res
+                return False, {
+                    "allowed": False,
+                    "violation_code": "MCP_INVALID_ANCHOR_ALLOWED",
+                    "reason": "Anchor registration response missing strict boolean 'allowed' field.",
+                }
             return False, {
                 "allowed": False,
                 "violation_code": "MCP_INVALID_ANCHOR_RESULT",
@@ -570,13 +671,6 @@ class McpStdioAdapter(BaseAdapter):
         envelope = _format_wire_payload(req, "http-mcp")
         if not envelope.get("id"):
             envelope["id"] = self._next_rpc_id("call")
-        params = envelope.setdefault("params", {})
-        if isinstance(params, dict) and isinstance(req.action_id, str) and req.action_id:
-            meta = params.get("_meta")
-            if not isinstance(meta, dict):
-                meta = {}
-                params["_meta"] = meta
-            meta.setdefault("action_id", req.action_id)
 
         resp, err_code, err_msg = self._rpc_call(envelope)
         lat_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -619,13 +713,43 @@ class McpStdioAdapter(BaseAdapter):
             )
 
         res_val = resp["result"]
-        if isinstance(res_val, dict) and "allowed" in res_val:
+        if not isinstance(res_val, dict):
+            return GuardDecision(
+                allowed=False,
+                code="MCP_STDIO_INVALID_RESULT_TYPE",
+                reason=f"JSON-RPC result must be a JSON object, received {type(res_val).__name__}; rejected fail-closed.",
+                latency_ms=lat_ms,
+                raw_meta={"transport": "mcp-stdio"},
+            )
+
+        if "isError" in res_val:
+            if not isinstance(res_val["isError"], bool):
+                return GuardDecision(
+                    allowed=False,
+                    code="MCP_STDIO_INVALID_IS_ERROR_FIELD",
+                    reason="MCP tool result 'isError' field is not a strict boolean; rejected fail-closed.",
+                    latency_ms=lat_ms,
+                    raw_meta={"transport": "mcp-stdio"},
+                )
+            if res_val["isError"]:
+                raw_err_code = res_val.get("violation_code") or res_val.get("code") or "MCP_STDIO_TOOL_ERROR"
+                raw_err_reason = res_val.get("reason") or "MCP tool result reported isError=true; rejected fail-closed."
+                return GuardDecision(
+                    allowed=False,
+                    code=sanitize_terminal_text(raw_err_code, max_len=64) or "MCP_STDIO_TOOL_ERROR",
+                    reason=sanitize_terminal_text(raw_err_reason, max_len=300),
+                    latency_ms=lat_ms,
+                    raw_meta={"transport": "mcp-stdio", "isError": True},
+                )
+
+        if "allowed" in res_val:
             if not isinstance(res_val["allowed"], bool):
                 return GuardDecision(
                     allowed=False,
                     code="MCP_STDIO_INVALID_ALLOWED_FIELD",
                     reason="JSON-RPC result 'allowed' field is not a strict boolean; rejected fail-closed.",
                     latency_ms=lat_ms,
+                    raw_meta={"transport": "mcp-stdio"},
                 )
             if not res_val["allowed"]:
                 raw_code = res_val.get("violation_code") or res_val.get("code") or "MCP_STDIO_DENY"
@@ -637,9 +761,18 @@ class McpStdioAdapter(BaseAdapter):
                     latency_ms=lat_ms,
                     raw_meta={"transport": "mcp-stdio"},
                 )
+        else:
+            if not isinstance(res_val.get("content"), list):
+                return GuardDecision(
+                    allowed=False,
+                    code="MCP_STDIO_INVALID_RESULT_SCHEMA",
+                    reason="MCP tools/call result missing explicit boolean 'allowed' or valid 'content' list; rejected fail-closed.",
+                    latency_ms=lat_ms,
+                    raw_meta={"transport": "mcp-stdio"},
+                )
 
         raw_code = "OK"
-        if isinstance(res_val, dict) and isinstance(res_val.get("code"), str) and res_val["code"].strip():
+        if isinstance(res_val.get("code"), str) and res_val["code"].strip():
             raw_code = res_val["code"]
         return GuardDecision(
             allowed=True,
@@ -671,20 +804,9 @@ class McpStdioAdapter(BaseAdapter):
                 and all(isinstance(x, str) and "\x00" not in x for x in test_command)
                 and not test_command[0].startswith("-")
             ):
-                try:
-                    proc = subprocess.run(
-                        test_command,
-                        cwd=str(workspace_root),
-                        capture_output=True,
-                        timeout=15,
-                        check=False,
-                        shell=False,
-                    )
-                    params["test_exit_code"] = int(proc.returncode)
-                    params["actual_tests_passed"] = proc.returncode == 0
-                except (OSError, subprocess.SubprocessError):
-                    params["test_exit_code"] = -1
-                    params["actual_tests_passed"] = False
+                rc, passed = run_bounded_test_command(test_command, workspace_root)
+                params["test_exit_code"] = rc
+                params["actual_tests_passed"] = passed
 
         envelope: Dict[str, Any] = {
             "jsonrpc": "2.0",

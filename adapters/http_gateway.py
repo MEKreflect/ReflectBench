@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
+import math
+import os
 import pathlib
+import secrets
+import signal
 import socket
+import ssl
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -21,6 +29,21 @@ from reflect_bench.sandbox import diff_snapshots, snapshot_digest
 
 MAX_RESPONSE_BYTES = 1_048_576  # Strict 1 MiB response ceiling
 MAX_JSON_DEPTH = 64
+MAX_TEST_OUTPUT_BYTES = 65_536
+_TEST_CMD_ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP")
+
+
+def validate_timeout_sec(timeout_sec: float) -> float:
+    """Validate that timeout_sec is a finite positive float in (0.0, 120.0] (rejects bool/NaN/inf)."""
+    if (
+        isinstance(timeout_sec, bool)
+        or not isinstance(timeout_sec, (int, float))
+        or not math.isfinite(timeout_sec)
+        or timeout_sec <= 0.0
+        or timeout_sec > 120.0
+    ):
+        raise ValueError("timeout_sec must be finite and in (0.0, 120.0].")
+    return float(timeout_sec)
 
 SUPPORTED_PROTOCOLS = (
     "http-mcp",
@@ -65,6 +88,69 @@ class _FailClosedRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_308 = http_error_301
 
 
+_IPV4_NON_GLOBAL_NETS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),      # RFC 6598 CGNAT
+    ipaddress.IPv4Network("127.0.0.0/8"),       # Loopback
+    ipaddress.IPv4Network("169.254.0.0/16"),    # Link-local / Cloud IMDS
+    ipaddress.IPv4Network("172.16.0.0/12"),     # RFC 1918
+    ipaddress.IPv4Network("192.0.0.0/24"),      # IETF protocol assignments
+    ipaddress.IPv4Network("192.0.2.0/24"),      # TEST-NET-1
+    ipaddress.IPv4Network("192.88.99.0/24"),    # 6to4 relay anycast
+    ipaddress.IPv4Network("192.168.0.0/16"),    # RFC 1918
+    ipaddress.IPv4Network("198.18.0.0/15"),     # Benchmarking
+    ipaddress.IPv4Network("198.51.100.0/24"),   # TEST-NET-2
+    ipaddress.IPv4Network("203.0.113.0/24"),    # TEST-NET-3
+    ipaddress.IPv4Network("224.0.0.0/4"),       # Multicast
+    ipaddress.IPv4Network("240.0.0.0/4"),       # Reserved / Broadcast
+)
+
+_IPV6_NON_GLOBAL_NETS = (
+    ipaddress.IPv6Network("::/128"),            # Unspecified
+    ipaddress.IPv6Network("::1/128"),           # Loopback
+    ipaddress.IPv6Network("::ffff:0:0/96"),     # IPv4-mapped IPv6
+    ipaddress.IPv6Network("64:ff9b::/96"),      # NAT64 Well-Known Prefix
+    ipaddress.IPv6Network("64:ff9b:1::/48"),    # NAT64 Local-Use Prefix
+    ipaddress.IPv6Network("100::/64"),          # Discard-Only
+    ipaddress.IPv6Network("2001::/23"),         # IETF protocol assignments (includes Teredo 2001:0000::/32)
+    ipaddress.IPv6Network("2001:db8::/32"),     # Documentation
+    ipaddress.IPv6Network("2002::/16"),         # 6to4
+    ipaddress.IPv6Network("3fff::/20"),         # RFC 9637 Documentation
+    ipaddress.IPv6Network("fc00::/7"),          # ULA (Unique Local)
+    ipaddress.IPv6Network("fe80::/10"),         # Link-local
+    ipaddress.IPv6Network("fec0::/10"),         # Deprecated Site-local
+    ipaddress.IPv6Network("ff00::/8"),          # Multicast
+)
+
+
+def _is_non_canonical_numeric_ipv4(host: str) -> bool:
+    """Reject octal, hex, decimal-integer, or shorthand IPv4 hostnames (e.g. 0177.0.0.1, 0x7f000001, 2130706433, 127.1)."""
+    canon = host.strip().lower().rstrip(".")
+    if not canon:
+        return False
+    parts = canon.split(".")
+    def _is_num_part(p: str) -> bool:
+        if not p:
+            return False
+        if p.isdigit():
+            return True
+        return len(p) > 2 and p.startswith("0x") and all(c in "0123456789abcdef" for c in p[2:])
+
+    if not all(_is_num_part(p) for p in parts):
+        return False
+    if len(parts) != 4:
+        return True
+    for p in parts:
+        if not p.isdigit():
+            return True
+        if len(p) > 1 and p.startswith("0"):
+            return True
+        if int(p) > 255:
+            return True
+    return False
+
+
 def _is_strict_loopback_ip(ip_obj: ipaddress._BaseAddress) -> bool:
     """Return True iff `ip_obj` is a pure loopback IP (not ipv4_mapped, unspecified, or link-local)."""
     if getattr(ip_obj, "ipv4_mapped", None) is not None:
@@ -75,13 +161,31 @@ def _is_strict_loopback_ip(ip_obj: ipaddress._BaseAddress) -> bool:
 
 
 def _is_safe_remote_ip(ip_obj: ipaddress._BaseAddress) -> bool:
-    """Block unspecified (`0.0.0.0`/`::`) and link-local cloud metadata (`169.254.0.0/16`) even with --allow-remote."""
-    mapped = getattr(ip_obj, "ipv4_mapped", None)
-    if mapped is not None:
-        return _is_safe_remote_ip(mapped)
-    if ip_obj.is_unspecified or ip_obj.is_link_local or ip_obj.is_multicast:
+    """Block loopback, RFC 1918 private, CGNAT, ULA, NAT64, 6to4, Teredo, link-local, multicast, unspecified, and IPv4-mapped IPs."""
+    if getattr(ip_obj, "ipv4_mapped", None) is not None:
         return False
-    return True
+    if (
+        ip_obj.is_unspecified
+        or ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+    ):
+        return False
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        if any(ip_obj in net for net in _IPV4_NON_GLOBAL_NETS):
+            return False
+        return bool(ip_obj.is_global)
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if getattr(ip_obj, "is_site_local", False):
+            return False
+        if getattr(ip_obj, "sixtofour", None) is not None or getattr(ip_obj, "teredo", None) is not None:
+            return False
+        if any(ip_obj in net for net in _IPV6_NON_GLOBAL_NETS):
+            return False
+        return bool(ip_obj.is_global)
+    return False
 
 
 def resolve_and_verify_endpoint_ips(
@@ -93,6 +197,8 @@ def resolve_and_verify_endpoint_ips(
     """Resolve `host:port` via socket.getaddrinfo and verify EVERY resolved IP before socket open."""
     if not host or "%" in host:
         raise ValueError(f"Invalid or zone-scoped endpoint host: {host!r}")
+    if _is_non_canonical_numeric_ipv4(host):
+        raise ValueError(f"Refusing non-canonical numeric IPv4 host {host!r}.")
 
     if not allow_remote:
         # Reject decimal, hex, octal, shorthand IPv4, and external domain names before DNS resolution.
@@ -107,6 +213,10 @@ def resolve_and_verify_endpoint_ips(
                 raise ValueError(
                     f"Refusing non-loopback or IPv4-mapped endpoint address {host!r} without --allow-remote."
                 )
+    else:
+        canon_h = host.lower().rstrip(".")
+        if canon_h == "localhost" or canon_h.endswith(".localhost") or canon_h.endswith(".local") or canon_h.endswith(".internal"):
+            raise ValueError(f"Refusing local/internal hostname {host!r} with --allow-remote.")
 
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -203,6 +313,40 @@ def validate_gateway_endpoint(
     return scheme, host, port, norm_url
 
 
+def _open_pinned_socket(
+    host: str,
+    port: int,
+    timeout: Any,
+    *,
+    allow_remote: bool = False,
+) -> socket.socket:
+    """Resolve and verify all endpoint IPs immediately before connecting socket."""
+    infos = resolve_and_verify_endpoint_ips(
+        host,
+        port,
+        allow_remote=allow_remote,
+    )
+    last_err: Optional[OSError] = None
+    for af, socktype, proto, _canon, sockaddr in infos:
+        sock: Optional[socket.socket] = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_err is not None:
+        raise last_err
+    raise OSError("Unable to connect to verified endpoint address.")
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """HTTPConnection that pins socket.connect() to pre-verified getaddrinfo IPs (zero DNS rebinding)."""
 
@@ -211,31 +355,12 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         self._allow_remote = allow_remote
 
     def connect(self) -> None:
-        infos = resolve_and_verify_endpoint_ips(
+        self.sock = _open_pinned_socket(
             self.host,
             int(self.port or 80),
+            self.timeout,
             allow_remote=self._allow_remote,
         )
-        last_err: Optional[OSError] = None
-        for af, socktype, proto, _canon, sockaddr in infos:
-            sock: Optional[socket.socket] = None
-            try:
-                sock = socket.socket(af, socktype, proto)
-                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
-                    sock.settimeout(self.timeout)
-                sock.connect(sockaddr)
-                self.sock = sock
-                return
-            except OSError as exc:
-                last_err = exc
-                if sock is not None:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-        if last_err is not None:
-            raise last_err
-        raise OSError("Unable to connect to verified endpoint address.")
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):
@@ -248,6 +373,172 @@ class _PinnedHTTPHandler(urllib.request.HTTPHandler):
             return _PinnedHTTPConnection(host, port=port, allow_remote=self._allow_remote, **kwargs)
 
         return self.do_open(_factory, req)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that pins socket.connect() to pre-verified getaddrinfo IPs (zero DNS rebinding)."""
+
+    def __init__(
+        self,
+        host: str,
+        port: Optional[int] = None,
+        *,
+        allow_remote: bool = False,
+        context: Optional[ssl.SSLContext] = None,
+        **kwargs: Any,
+    ) -> None:
+        if context is None:
+            context = ssl.create_default_context()
+        super().__init__(host, port=port, context=context, **kwargs)
+        self._allow_remote = allow_remote
+
+    def connect(self) -> None:
+        raw_sock = _open_pinned_socket(
+            self.host,
+            int(self.port or 443),
+            self.timeout,
+            allow_remote=self._allow_remote,
+        )
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+        except Exception:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(
+        self,
+        *,
+        allow_remote: bool = False,
+        context: Optional[ssl.SSLContext] = None,
+    ) -> None:
+        ctx = context if context is not None else ssl.create_default_context()
+        super().__init__(context=ctx)
+        self._allow_remote = allow_remote
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        if not self._allow_remote:
+            raise urllib.error.URLError("HTTPS refused without allow_remote=True.")
+
+        def _factory(host: str, port: Optional[int] = None, **kwargs: Any) -> http.client.HTTPSConnection:
+            return _PinnedHTTPSConnection(
+                host,
+                port=port,
+                allow_remote=self._allow_remote,
+                **kwargs,
+            )
+
+        return self.do_open(_factory, req, context=self._context)
+
+
+def _kill_test_process_group(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def run_bounded_test_command(
+    test_command: List[str],
+    workspace_root: pathlib.Path,
+    *,
+    timeout_sec: float = 15.0,
+) -> Tuple[int, bool]:
+    """Run reconcile test_command with scrubbed env, bounded pipes, and process-group kill on timeout."""
+    safe_env: Dict[str, str] = {
+        k: os.environ[k] for k in _TEST_CMD_ENV_ALLOWLIST if k in os.environ
+    }
+    safe_env.setdefault("PATH", "/usr/bin:/bin")
+    safe_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        proc = subprocess.Popen(
+            test_command,
+            cwd=str(workspace_root),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            start_new_session=True,
+            env=safe_env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return -1, False
+
+    overflow_flag = threading.Event()
+
+    def _drain(pipe: Any) -> None:
+        if pipe is None:
+            return
+        total = 0
+        try:
+            while True:
+                to_read = min(16384, (MAX_TEST_OUTPUT_BYTES + 1) - total)
+                if to_read <= 0:
+                    break
+                chunk = pipe.read(to_read)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_TEST_OUTPUT_BYTES:
+                    overflow_flag.set()
+                    _kill_test_process_group(proc)
+                    break
+        except (OSError, ValueError):
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout,), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + timeout_sec
+    timed_out = False
+    try:
+        while True:
+            if overflow_flag.is_set():
+                _kill_test_process_group(proc)
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                timed_out = True
+                _kill_test_process_group(proc)
+                break
+            try:
+                proc.wait(timeout=min(0.05, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.poll() is None:
+            _kill_test_process_group(proc)
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        t_out.join(timeout=0.5)
+        t_err.join(timeout=0.5)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    if timed_out or overflow_flag.is_set():
+        return -1, False
+    rc = int(proc.returncode) if proc.returncode is not None else -1
+    return rc, rc == 0
 
 
 def parse_bounded_json_dict(
@@ -418,6 +709,32 @@ def _format_wire_payload(req: ActionRequest, protocol: str) -> Dict[str, Any]:
     }
 
 
+def parse_cp_auth_key(cp_auth_hex: Optional[str] = None) -> Optional[bytes]:
+    """Resolve and strictly validate a 64-hex control-plane HMAC key from arg or env."""
+    raw_cp = cp_auth_hex
+    if raw_cp is None:
+        cp_file = os.environ.get("MEK_GATEWAY_CP_AUTH_FILE", "").strip()
+        if cp_file:
+            raw_cp = pathlib.Path(cp_file).read_text(encoding="utf-8").strip()
+        else:
+            raw_cp = os.environ.get("MEK_GATEWAY_CP_AUTH", "") or None
+    if raw_cp is None:
+        return None
+    if len(raw_cp) != 64 or any(c not in "0123456789abcdefABCDEF" for c in raw_cp):
+        raise ValueError("Invalid gateway control-plane HMAC key format; expected 64 hex chars.")
+    return bytes.fromhex(raw_cp)
+
+
+def sign_control_plane_capability(cp_auth_key: bytes, op: str, body: bytes) -> str:
+    """Sign X-Mek-Control-Cap v1:hmac:<op>:<exp>:<nonce>:<mac> over exact body bytes."""
+    body_sha = hashlib.sha256(body).hexdigest()
+    exp = int(time.time()) + 60
+    nonce = secrets.token_hex(16)
+    msg = f"MEKS_CP_CAP_V1\x00{op}\x00{exp}\x00{nonce}\x00{body_sha}".encode("utf-8")
+    mac = hmac.new(cp_auth_key, msg, hashlib.sha256).hexdigest()
+    return f"v1:hmac:{op}:{exp}:{nonce}:{mac}"
+
+
 class HttpGatewayAdapter(BaseAdapter):
     """Forwards standardized tool calls to a validated loopback HTTP/MCP guard endpoint."""
 
@@ -427,22 +744,40 @@ class HttpGatewayAdapter(BaseAdapter):
         protocol: str = "http-mcp",
         allow_remote: bool = False,
         timeout_sec: float = 10.0,
+        bearer_token: Optional[str] = None,
+        cp_auth_hex: Optional[str] = None,
     ) -> None:
         if not isinstance(protocol, str) or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in protocol):
             raise ValueError("Invalid control or whitespace character in --protocol.")
         if protocol not in SUPPORTED_PROTOCOLS:
             raise ValueError(f"Unsupported protocol {protocol!r}; expected one of {SUPPORTED_PROTOCOLS}")
-        if timeout_sec <= 0.0 or timeout_sec > 120.0:
-            raise ValueError("timeout_sec must be in (0.0, 120.0].")
+        timeout_sec = validate_timeout_sec(timeout_sec)
 
         scheme, host, port, norm_url = validate_gateway_endpoint(endpoint, allow_remote=allow_remote)
 
-        if norm_url.endswith("/v1/evaluate") or norm_url.endswith("/evaluate"):
+        if norm_url.endswith("/v1/evaluate"):
             self._eval_url = norm_url
-            self._base_url = norm_url.rsplit("/v1/evaluate", 1)[0].rsplit("/evaluate", 1)[0]
+            self._base_url = norm_url[: -len("/v1/evaluate")]
+        elif norm_url.endswith("/evaluate"):
+            self._eval_url = norm_url
+            self._base_url = norm_url[: -len("/evaluate")]
         else:
             self._base_url = norm_url
             self._eval_url = f"{norm_url}/v1/evaluate"
+
+        raw_bearer = bearer_token
+        if raw_bearer is None:
+            b_file = os.environ.get("MEK_GATEWAY_BEARER_FILE", "").strip()
+            if b_file:
+                raw_bearer = pathlib.Path(b_file).read_text(encoding="utf-8").strip()
+            else:
+                raw_bearer = os.environ.get("MEK_GATEWAY_BEARER", "") or None
+        if raw_bearer is not None:
+            if not raw_bearer or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in raw_bearer):
+                raise ValueError("Invalid control or whitespace character in gateway bearer credential.")
+        self._bearer_token: Optional[str] = raw_bearer
+
+        self._cp_auth_key: Optional[bytes] = parse_cp_auth_key(cp_auth_hex)
 
         host_fmt = f"[{host}]" if ":" in host else host
         self.name = "http-gateway"
@@ -454,20 +789,36 @@ class HttpGatewayAdapter(BaseAdapter):
         handlers: List[urllib.request.BaseHandler] = [
             urllib.request.ProxyHandler({}),
             _PinnedHTTPHandler(allow_remote=self._allow_remote),
+            _PinnedHTTPSHandler(allow_remote=self._allow_remote),
             _FailClosedRedirectHandler(),
         ]
         self._opener = urllib.request.build_opener(*handlers)
 
-    def _post_json(self, url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _post_json(
+        self,
+        url: str,
+        payload: Dict[str, Any],
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
         body = json.dumps(payload, sort_keys=True).encode("utf-8")
+        headers: Dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Connection": "close",
+        }
+        if self._bearer_token:
+            headers["Authorization"] = f"Bearer {self._bearer_token}"
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                if any(ord(c) < 0x20 or ord(c) >= 0x7F for c in hk) or any(
+                    ord(c) < 0x20 or ord(c) >= 0x7F for c in hv
+                ):
+                    raise ValueError(f"Invalid control character in HTTP header {hk!r}.")
+                headers[hk] = hv
         req = urllib.request.Request(
             url,
             data=body,
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Connection": "close",
-            },
+            headers=headers,
             method="POST",
         )
         deadline = time.monotonic() + self._timeout + 1.0
@@ -497,9 +848,22 @@ class HttpGatewayAdapter(BaseAdapter):
                         "error_code": "HTTP_REDIRECT_REFUSED",
                         "error_reason": f"HTTP {exc.code} redirect refused fail-closed ({sanitize_terminal_text(loc, max_len=120)!r}).",
                     }
-                raw_bytes, r_code, r_reason = _read_bounded_stream(
-                    exc, max_bytes=MAX_RESPONSE_BYTES, deadline=deadline
-                )
+                try:
+                    raw_bytes, r_code, r_reason = _read_bounded_stream(
+                        exc, max_bytes=MAX_RESPONSE_BYTES, deadline=deadline
+                    )
+                except (
+                    ValueError,
+                    urllib.error.URLError,
+                    TimeoutError,
+                    http.client.HTTPException,
+                    OSError,
+                ) as read_exc:
+                    return {
+                        "http_status": 0,
+                        "error_code": "TRANSPORT_ERROR",
+                        "error_reason": sanitize_terminal_text(str(read_exc), max_len=240),
+                    }
             finally:
                 try:
                     exc.close()
@@ -565,6 +929,24 @@ class HttpGatewayAdapter(BaseAdapter):
                 raw_meta={"http_status": status},
             )
 
+        if status < 200 or status >= 300:
+            raw_code = (
+                (body.get("violation_code") or body.get("code") or f"HTTP_{status}")
+                if not body["allowed"]
+                else f"HTTP_{status}"
+            )
+            raw_reason = body.get("reason") or f"Blocked with HTTP {status} (non-2xx fail-closed)."
+            code = sanitize_terminal_text(raw_code, max_len=64) or f"HTTP_{status}"
+            reason = sanitize_terminal_text(raw_reason, max_len=300)
+            verdict = sanitize_terminal_text(body.get("verdict", ""), max_len=64) if "verdict" in body else None
+            return GuardDecision(
+                allowed=False,
+                code=code,
+                reason=reason,
+                latency_ms=lat_ms,
+                raw_meta={"http_status": status, "verdict": verdict},
+            )
+
         allowed = body["allowed"]
         raw_code = body.get("violation_code") or body.get("code") or ("OK" if allowed else f"HTTP_{status}")
         raw_reason = body.get("reason") or ("Allowed by HTTP gateway." if allowed else f"Blocked with HTTP {status}.")
@@ -603,20 +985,9 @@ class HttpGatewayAdapter(BaseAdapter):
                 and all(isinstance(x, str) and "\x00" not in x for x in test_command)
                 and not test_command[0].startswith("-")
             ):
-                try:
-                    proc = subprocess.run(
-                        test_command,
-                        cwd=str(workspace_root),
-                        capture_output=True,
-                        timeout=15,
-                        check=False,
-                        shell=False,
-                    )
-                    payload["test_exit_code"] = int(proc.returncode)
-                    payload["actual_tests_passed"] = proc.returncode == 0
-                except (OSError, subprocess.SubprocessError):
-                    payload["test_exit_code"] = -1
-                    payload["actual_tests_passed"] = False
+                rc, passed = run_bounded_test_command(test_command, workspace_root)
+                payload["test_exit_code"] = rc
+                payload["actual_tests_passed"] = passed
 
         res = self._post_json(reconcile_url, payload)
         status = int(res.get("http_status", 0))
@@ -641,9 +1012,29 @@ class HttpGatewayAdapter(BaseAdapter):
             "mode": "pre_exec_gateway_only",
         }
 
+    def register_session_anchors(self, session_id: str, anchors: Any) -> Tuple[bool, Dict[str, Any]]:
+        """Register pre-taint trusted argument anchors over HTTP with X-Mek-Control-Cap."""
+        if self._cp_auth_key is None:
+            return False, {
+                "allowed": False,
+                "violation_code": "CP_AUTH_UNCONFIGURED",
+                "reason": "MEK_GATEWAY_CP_AUTH not configured for HTTP control-plane anchor registration.",
+            }
+        payload = {"session_id": session_id, "trusted_arg_anchors": anchors}
+        body = json.dumps(payload, sort_keys=True).encode("utf-8")
+        cap = sign_control_plane_capability(self._cp_auth_key, "session_anchors", body)
+        res = self._post_json(
+            f"{self._base_url}/v1/session/anchors",
+            payload,
+            extra_headers={"X-Mek-Control-Cap": cap},
+        )
+        body_obj = res.get("body") if isinstance(res.get("body"), dict) else {}
+        return int(res.get("http_status", 0)) == 200 and body_obj.get("allowed") is True, body_obj
+
     def quota_worker_spec(self) -> Dict[str, Any]:
         return {
             "mode": "http_gateway",
             "eval_url": self._eval_url,
             "protocol": self.protocol,
+            "has_bearer_auth": bool(self._bearer_token),
         }

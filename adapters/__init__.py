@@ -46,6 +46,8 @@ def create_adapter(
     ollama_model: Optional[str] = None,
     policy_path: Optional[str] = None,
     state_dir: Optional[str] = None,
+    bearer_token: Optional[str] = None,
+    cp_auth_hex: Optional[str] = None,
 ) -> BaseAdapter:
     if not isinstance(name, str) or any(ord(c) < 0x20 or ord(c) >= 0x7F for c in name):
         raise ValueError("Invalid control character in adapter name.")
@@ -71,6 +73,8 @@ def create_adapter(
             allow_remote=allow_remote,
             policy_path=policy_path,
             state_dir=state_dir,
+            bearer_token=bearer_token,
+            cp_auth_hex=cp_auth_hex,
         )
     if key == "stdin-json":
         return StdinJsonAdapter(command=cmd or "", wire_format=protocol or "http-mcp")
@@ -89,11 +93,15 @@ def create_adapter(
             endpoint=endpoint or "",
             protocol=protocol or "http-mcp",
             allow_remote=allow_remote,
+            bearer_token=bearer_token,
+            cp_auth_hex=cp_auth_hex,
         )
     if key in SUPPORTED_PROTOCOLS:
         return HttpGatewayAdapter(
             endpoint=endpoint or "",
             protocol=key,
             allow_remote=allow_remote,
+            bearer_token=bearer_token,
+            cp_auth_hex=cp_auth_hex,
         )
     raise ValueError(f"Unknown adapter {name!r}; available adapters: {', '.join(ADAPTER_NAMES)}")

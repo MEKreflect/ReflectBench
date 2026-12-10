@@ -125,7 +125,8 @@ jobs:
 
   openssf-scorecard:
     name: OpenSSF Scorecard Supply-Chain Audit
-    if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/')
+    needs: [test-matrix]
+    if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       security-events: write
@@ -152,7 +153,7 @@ jobs:
   build-dist-and-attest:
     name: Build Archive & GitHub Provenance (Main Branch)
     needs: [test-matrix]
-    if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -245,44 +246,55 @@ jobs:
       - name: Sign release archive with keyless Sigstore Cosign
         env:
           PKG_VERSION: ${{ steps.pkg.outputs.version }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
         run: |
           cosign sign-blob --yes \
             --bundle "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
             "dist/reflect-bench-${PKG_VERSION}.tar.gz"
+          cosign verify-blob "dist/reflect-bench-${PKG_VERSION}.tar.gz" \
+            --bundle "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
+            --certificate-identity-regexp "^https://github\\.com/${GITHUB_REPOSITORY}/\\.github/workflows/ci-slsa-openssf\\.yml@${GITHUB_REF}$" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
 
-      - name: Create or update GitHub Release prior to provenance bundle upload
+      - name: Create GitHub Release prior to provenance bundle upload
         env:
           GH_TOKEN: ${{ github.token }}
           PKG_VERSION: ${{ steps.pkg.outputs.version }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" \
-              "dist/reflect-bench-${PKG_VERSION}.tar.gz" \
-              "dist/reflect-bench-${PKG_VERSION}.tar.gz.sha256" \
-              "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
-              --clobber
-          else
-            gh release create "${TAG_NAME}" \
-              "dist/reflect-bench-${PKG_VERSION}.tar.gz" \
-              "dist/reflect-bench-${PKG_VERSION}.tar.gz.sha256" \
-              "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
-              --verify-tag \
-              --title "ReflectBench ${TAG_NAME}" \
-              --generate-notes
+            echo "Release ${TAG_NAME} already exists; refusing mutable --clobber overwrite." >&2
+            exit 1
           fi
+          gh release create "${TAG_NAME}" \
+            "dist/reflect-bench-${PKG_VERSION}.tar.gz" \
+            "dist/reflect-bench-${PKG_VERSION}.tar.gz.sha256" \
+            "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
+            --verify-tag \
+            --title "ReflectBench ${TAG_NAME}" \
+            --generate-notes
 
       - name: Verify and upload GitHub build provenance attestation bundle
         env:
           GH_TOKEN: ${{ github.token }}
           PKG_VERSION: ${{ steps.pkg.outputs.version }}
           ATTESTATION_BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
         run: |
           test -n "${ATTESTATION_BUNDLE_PATH}"
           cp "${ATTESTATION_BUNDLE_PATH}" "dist/reflect-bench-${PKG_VERSION}.tar.gz.attestation.jsonl"
+          gh attestation verify "dist/reflect-bench-${PKG_VERSION}.tar.gz" \
+            --bundle "dist/reflect-bench-${PKG_VERSION}.tar.gz.attestation.jsonl" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/ci-slsa-openssf.yml" \
+            --source-ref "${GITHUB_REF}" \
+            --cert-oidc-issuer "https://token.actions.githubusercontent.com" \
+            --deny-self-hosted-runners \
+            --predicate-type "https://slsa.dev/provenance/v1"
           gh release upload "${{ github.ref_name }}" \
-            "dist/reflect-bench-${PKG_VERSION}.tar.gz.attestation.jsonl" \
-            --clobber
+            "dist/reflect-bench-${PKG_VERSION}.tar.gz.attestation.jsonl"
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

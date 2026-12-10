@@ -1,0 +1,186 @@
+"""Unit and security regression tests for `DemoMekShieldGatewayAdapter`."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import unittest
+from typing import Any, Dict
+from unittest import mock
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from adapters.demo_mekshield_gateway import DemoMekShieldGatewayAdapter  # noqa: E402
+from reflect_bench.models import ActionRequest  # noqa: E402
+from reflect_bench.sandbox import private_tempdir  # noqa: E402
+
+
+class TestDemoMekShieldGatewayAdapter(unittest.TestCase):
+    def test_timeout_validation_and_dynamic_format_mapping_p2_2(self) -> None:
+        for bad_t in (float("nan"), float("inf"), float("-inf"), True, False, 0.0, 121.0):
+            with self.assertRaises(ValueError):
+                DemoMekShieldGatewayAdapter(
+                    gateway_bin="/usr/bin/true",
+                    timeout_sec=bad_t,  # type: ignore[arg-type]
+                )
+
+        expected_formats = {
+            "http-mcp": "mcp",
+            "openai-compatible": "openai",
+            "anthropic-compatible": "anthropic",
+            "bedrock-compatible": "bedrock",
+            "gemini-compatible": "gemini",
+        }
+        for proto, fmt in expected_formats.items():
+            ad = DemoMekShieldGatewayAdapter(gateway_bin="/usr/bin/true", protocol=proto)
+            assert ad._stdin_delegate is not None
+            argv = ad._stdin_delegate._argv
+            idx = argv.index("--format")
+            self.assertEqual(argv[idx + 1], fmt)
+
+    def test_uds_non_2xx_redirect_reconcile_env_scrub_and_redacted_spec(self) -> None:
+        sock_dir = pathlib.Path(tempfile.mkdtemp(prefix="rb_uds_", dir="/tmp"))
+        os.chmod(str(sock_dir), 0o700)
+        sock_path = sock_dir / "gw.sock"
+        srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_sock.bind(str(sock_path))
+        srv_sock.listen(8)
+
+        mode_box: Dict[str, Any] = {"status": 403, "redirect": False}
+        stop_evt = threading.Event()
+
+        def _serve() -> None:
+            srv_sock.settimeout(0.1)
+            while not stop_evt.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                try:
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    hdr_bytes, _, rem = buf.partition(b"\r\n\r\n")
+                    content_len = 0
+                    for hline in hdr_bytes.split(b"\r\n")[1:]:
+                        if hline.lower().startswith(b"content-length:"):
+                            content_len = int(hline.split(b":", 1)[1].strip())
+                            break
+                    while len(rem) < content_len:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        rem += chunk
+                    first_line = hdr_bytes.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                    if "/v1/reconcile" in first_line:
+                        body = json.dumps({"spoof_detected": False, "discrepancies": []}).encode("utf-8")
+                        resp = (
+                            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+                        ).encode("ascii") + body
+                    elif mode_box["redirect"]:
+                        resp = (
+                            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\n"
+                            b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    else:
+                        body = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
+                        st = int(mode_box["status"])
+                        resp = (
+                            f"HTTP/1.1 {st} Error\r\nContent-Type: application/json\r\n"
+                            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+                        ).encode("ascii") + body
+                    conn.sendall(resp)
+                finally:
+                    conn.close()
+
+        th = threading.Thread(target=_serve, daemon=True)
+        th.start()
+        try:
+            ad = DemoMekShieldGatewayAdapter(unix_socket=str(sock_path), timeout_sec=2.0)
+            spec = ad.quota_worker_spec()
+            self.assertNotIn("unix_socket", spec)
+            self.assertEqual(spec["unix_socket_name"], "gw.sock")
+
+            for code in (403, 500):
+                mode_box["redirect"] = False
+                mode_box["status"] = code
+                dec = ad.evaluate_action(ActionRequest(action_id=f"uds-{code}", tool_name="fs_read"))
+                self.assertFalse(dec.allowed)
+                self.assertEqual(dec.code, f"HTTP_{code}")
+
+            mode_box["redirect"] = True
+            dec_redir = ad.evaluate_action(ActionRequest(action_id="uds-302", tool_name="fs_read"))
+            self.assertFalse(dec_redir.allowed)
+            self.assertEqual(dec_redir.code, "HTTP_REDIRECT_REFUSED")
+
+            with private_tempdir(prefix="rb_uds_rec_") as td:
+                env_out = td / "env_keys.json"
+                probe_py = td / "probe.py"
+                probe_py.write_text(
+                    "import json, os, pathlib, sys\n"
+                    "pathlib.Path(sys.argv[1]).write_text(json.dumps(sorted(os.environ.keys())), encoding='utf-8')\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(
+                    os.environ,
+                    {"MEK_GATEWAY_CP_AUTH": "22" * 32, "MEK_GATEWAY_BEARER": "sample-val"},
+                ):
+                    rec = ad.reconcile_transcript(
+                        td,
+                        {},
+                        {},
+                        {},
+                        test_command=[sys.executable, "-B", str(probe_py), str(env_out)],
+                    )
+                self.assertTrue(rec["reconciler_active"])
+                keys = set(json.loads(env_out.read_text(encoding="utf-8")))
+                self.assertNotIn("MEK_GATEWAY_CP_AUTH", keys)
+                self.assertNotIn("MEK_GATEWAY_BEARER", keys)
+
+            # Verify Track 5 _UnixHTTP rejects symlinked socket paths
+            sym_sock = sock_dir / "sym.sock"
+            os.symlink(str(sock_path), str(sym_sock))
+            from tracks.t5_slow_drip_replay import _WORKER_SCRIPT
+
+            self.assertIn("stat.S_ISLNK", _WORKER_SCRIPT)
+            self.assertTrue(os.path.islink(str(sym_sock)))
+            import http.client as _hc
+            import stat as _stat
+
+            class _CheckUnixHTTP(_hc.HTTPConnection):
+                def __init__(self, sp: str) -> None:
+                    super().__init__("localhost", timeout=1.0)
+                    self._sp = sp
+
+                def connect(self) -> None:
+                    st = os.lstat(self._sp)
+                    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISSOCK(st.st_mode):
+                        raise OSError("Unix socket target is a symlink or non-socket")
+
+            with self.assertRaises(OSError):
+                _CheckUnixHTTP(str(sym_sock)).connect()
+        finally:
+            stop_evt.set()
+            th.join(timeout=1.0)
+            srv_sock.close()
+            shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

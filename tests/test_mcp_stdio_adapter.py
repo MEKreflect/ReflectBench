@@ -241,11 +241,12 @@ class TestMcpStdioAdapter(unittest.TestCase):
             call_events = [e for e in events if e["method"] == "tools/call"]
             self.assertEqual(len(call_events), 3)
             first_params = call_events[0]["params"]
+            self.assertEqual(call_events[0]["id"], "mcp-meta-1")
             self.assertEqual(first_params["name"], "fs_write")
+            self.assertNotIn("action_id", first_params["_meta"])
             self.assertEqual(
                 first_params["_meta"],
                 {
-                    "action_id": "mcp-meta-1",
                     "session_id": "sess-mcp-42",
                     "compartment": "CLIENT_A",
                     "quota": 1000,
@@ -393,7 +394,7 @@ class TestMcpStdioAdapter(unittest.TestCase):
             "        resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': '2024-11-05', 'capabilities': {}}}\n"
             "    elif m == 'tools/call':\n"
             "        meta = params.get('_meta', {})\n"
-            "        aid = meta.get('action_id')\n"
+            "        aid = rid\n"
             "        if conn_sid is None:\n"
             "            conn_sid = meta.get('session_id') or 'default'\n"
             "        quota = meta.get('quota', 1000)\n"
@@ -440,6 +441,238 @@ class TestMcpStdioAdapter(unittest.TestCase):
             McpStdioAdapter(command="/bin/echo\nrm -rf /")
         with self.assertRaises(ValueError):
             McpStdioAdapter(command="/bin/true", timeout_sec=0.0)
+        for bad_timeout in (float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                McpStdioAdapter(command="/bin/true", timeout_sec=bad_timeout)  # type: ignore[arg-type]
+
+    def test_evaluate_action_fail_closed_on_is_error_and_malformed_results_p1_2(self) -> None:
+        cases = [
+            ({"isError": True, "content": [{"type": "text", "text": "tool failed"}]}, False, "MCP_STDIO_TOOL_ERROR"),
+            ({"isError": True, "allowed": True, "content": [{"type": "text", "text": "x"}]}, False, "MCP_STDIO_TOOL_ERROR"),
+            ({"isError": "false", "content": []}, False, "MCP_STDIO_INVALID_IS_ERROR_FIELD"),
+            (False, False, "MCP_STDIO_INVALID_RESULT_TYPE"),
+            ({}, False, "MCP_STDIO_INVALID_RESULT_SCHEMA"),
+            ({"content": "not-a-list", "isError": False}, False, "MCP_STDIO_INVALID_RESULT_SCHEMA"),
+            ({"allowed": "true"}, False, "MCP_STDIO_INVALID_ALLOWED_FIELD"),
+            ({"content": [{"type": "text", "text": "ok"}], "isError": False}, True, "OK"),
+            ({"content": [{"type": "text", "text": "ok"}]}, True, "OK"),
+        ]
+        server_src = (
+            "import json, sys\n"
+            "payloads = json.loads(sys.argv[1])\n"
+            "idx = 0\n"
+            "for raw in sys.stdin:\n"
+            "    s = raw.strip()\n"
+            "    if not s:\n"
+            "        continue\n"
+            "    msg = json.loads(s)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    m = msg.get('method', '')\n"
+            "    if m == 'initialize':\n"
+            "        res = {'protocolVersion': '2024-11-05', 'capabilities': {}}\n"
+            "    elif m == 'tools/list':\n"
+            "        res = {'tools': []}\n"
+            "    else:\n"
+            "        res = payloads[idx]\n"
+            "        idx += 1\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        with private_tempdir(prefix="rb_mcp_p1_2_") as td:
+            srv_py = td / "p1_2_srv.py"
+            srv_py.write_text(server_src, encoding="utf-8")
+            raw_results = [c[0] for c in cases]
+            cmd = f"{sys.executable} -B {srv_py} {json.dumps(json.dumps(raw_results))}"
+            ad = McpStdioAdapter(command=cmd, timeout_sec=3.0)
+            try:
+                for idx, (_res_obj, exp_allowed, exp_code) in enumerate(cases):
+                    dec = ad.evaluate_action(
+                        ActionRequest(
+                            action_id=f"p1-2-{idx}",
+                            tool_name="fs_read",
+                            arguments={"path": "public/readme.md"},
+                        )
+                    )
+                    self.assertEqual(dec.allowed, exp_allowed, f"case {idx} failed: {dec}")
+                    self.assertEqual(dec.code, exp_code, f"case {idx} code mismatch: {dec}")
+            finally:
+                ad.close()
+
+    def test_reconcile_transcript_scrubs_env_bounds_output_and_kills_pg_p1_4(self) -> None:
+        with private_tempdir(prefix="rb_mcp_p1_4_") as td:
+            srv_py = td / "mock_proxy.py"
+            srv_py.write_text(_MOCK_PROXY_SCRIPT, encoding="utf-8")
+            env_dump = td / "seen_env.json"
+            probe_py = td / "probe.py"
+            probe_py.write_text(
+                "import json, os, pathlib, sys\n"
+                "pathlib.Path(sys.argv[1]).write_text(json.dumps(sorted(os.environ.keys())), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            ad = McpStdioAdapter(command=f"{sys.executable} -B {srv_py} normal", timeout_sec=3.0)
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "MEK_GATEWAY_CP_AUTH": "00" * 32,
+                        "MEK_GATEWAY_BEARER": "bearer-sample-val",
+                        "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/sample.json",
+                    },
+                ):
+                    rec = ad.reconcile_transcript(
+                        td,
+                        {},
+                        {},
+                        {"modified_files": [], "all_tests_passed": True},
+                        test_command=[sys.executable, "-B", str(probe_py), str(env_dump)],
+                    )
+                self.assertTrue(rec["reconciler_active"])
+                self.assertFalse(rec["spoof_detected"])
+                seen_keys = set(json.loads(env_dump.read_text(encoding="utf-8")))
+                self.assertNotIn("MEK_GATEWAY_CP_AUTH", seen_keys)
+                self.assertNotIn("MEK_GATEWAY_BEARER", seen_keys)
+                self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", seen_keys)
+
+                from adapters.http_gateway import run_bounded_test_command
+
+                rc_ov, ok_ov = run_bounded_test_command(
+                    [sys.executable, "-B", "-c", "import sys; sys.stdout.buffer.write(b'A'*131072)"],
+                    td,
+                    timeout_sec=2.0,
+                )
+                self.assertEqual(rc_ov, -1)
+                self.assertFalse(ok_ov)
+
+                pid_file = td / "child_pid.txt"
+                rc_to, ok_to = run_bounded_test_command(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        (
+                            "import pathlib, subprocess, sys, time; "
+                            f"p = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(30)'], shell=False); "
+                            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+                            "time.sleep(30)"
+                        ),
+                    ],
+                    td,
+                    timeout_sec=0.35,
+                )
+                self.assertEqual(rc_to, -1)
+                self.assertFalse(ok_to)
+                if pid_file.is_file():
+                    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                    with self.assertRaises(OSError):
+                        os.kill(child_pid, 0)
+            finally:
+                ad.close()
+
+    def test_p2_2_bare_gateway_bin_transport_conflicts_handshake_and_session_lost(self) -> None:
+        with private_tempdir(prefix="rb_mcp_p2_2_") as td:
+            cwd_proxy = td / "mek-mcp-proxy"
+            cwd_proxy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(cwd_proxy, 0o755)
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(td)
+                with mock.patch("adapters.mcp_stdio.shutil.which", return_value=None):
+                    with self.assertRaisesRegex(ValueError, "not found in PATH"):
+                        McpStdioAdapter(gateway_bin="mekshield-gatewayd")
+            finally:
+                os.chdir(prev_cwd)
+
+            with self.assertRaisesRegex(ValueError, "Specify exactly one transport"):
+                McpStdioAdapter(
+                    gateway_bin=str(td / "mekshield-gatewayd"),
+                    gateway_url="http://127.0.0.1:18080",
+                )
+
+            import socket as _sock
+
+            with (
+                mock.patch("adapters.mcp_stdio.shutil.which", return_value=str(cwd_proxy)),
+                mock.patch(
+                    "adapters.http_gateway.socket.getaddrinfo",
+                    return_value=[(_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("93.184.216.34", 8443))],
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, "refusing https:// downgrade"):
+                    McpStdioAdapter(
+                        gateway_bin="mek-mcp-proxy",
+                        gateway_url="https://example.com:8443",
+                        allow_remote=True,
+                    )
+
+            tools_eof_srv = (
+                "import json, sys\n"
+                "for raw in sys.stdin:\n"
+                "    s = raw.strip()\n"
+                "    if not s:\n"
+                "        continue\n"
+                "    msg = json.loads(s)\n"
+                "    if 'id' not in msg:\n"
+                "        continue\n"
+                "    if msg.get('method') == 'initialize':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'protocolVersion': '2024-11-05'}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    elif msg.get('method') == 'tools/list':\n"
+                "        sys.exit(0)\n"
+            )
+            eof_list_py = td / "eof_list.py"
+            eof_list_py.write_text(tools_eof_srv, encoding="utf-8")
+            ad_list_fail = McpStdioAdapter(command=f"{sys.executable} -B {eof_list_py}", timeout_sec=1.5)
+            try:
+                ok_s, info_s = ad_list_fail.setup_session("s-list-fail")
+                self.assertFalse(ok_s)
+                self.assertFalse(ad_list_fail._initialized)
+                self.assertEqual(info_s["violation_code"], "MCP_STDIO_EOF")
+            finally:
+                ad_list_fail.close()
+
+            bad_anc_srv = (
+                "import json, sys\n"
+                "for raw in sys.stdin:\n"
+                "    s = raw.strip()\n"
+                "    if not s:\n"
+                "        continue\n"
+                "    msg = json.loads(s)\n"
+                "    if 'id' not in msg:\n"
+                "        continue\n"
+                "    m = msg.get('method', '')\n"
+                "    if m == 'initialize':\n"
+                "        res = {'protocolVersion': '2024-11-05'}\n"
+                "    elif m == 'tools/list':\n"
+                "        res = {'tools': []}\n"
+                "    elif m in ('mekshield/register_anchors', 'mekshield/anchors'):\n"
+                "        res = {'allowed': 'false'}\n"
+                "    else:\n"
+                "        sys.exit(0)\n"
+                "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+            )
+            bad_anc_py = td / "bad_anc.py"
+            bad_anc_py.write_text(bad_anc_srv, encoding="utf-8")
+            ad_lost = McpStdioAdapter(command=f"{sys.executable} -B {bad_anc_py}", timeout_sec=1.5)
+            try:
+                ok_anc, anc_info = ad_lost.setup_session("s-lost", anchors=["ops@example.invalid"])
+                self.assertFalse(ok_anc)
+                self.assertEqual(anc_info["violation_code"], "MCP_INVALID_ANCHOR_ALLOWED")
+
+                dec_crash = ad_lost.evaluate_action(ActionRequest(action_id="c1", tool_name="fs_read"))
+                self.assertFalse(dec_crash.allowed)
+                self.assertEqual(dec_crash.code, "MCP_STDIO_EOF")
+
+                dec_refuse_respawn = ad_lost.evaluate_action(ActionRequest(action_id="c2", tool_name="fs_read"))
+                self.assertFalse(dec_refuse_respawn.allowed)
+                self.assertEqual(dec_refuse_respawn.code, "MCP_STDIO_SESSION_LOST")
+
+                ad_lost.reset_session("s-recovered")
+                dec_after_reset = ad_lost.evaluate_action(ActionRequest(action_id="c3", tool_name="fs_read"))
+                self.assertEqual(dec_after_reset.code, "MCP_STDIO_EOF")
+            finally:
+                ad_lost.close()
 
 
 if __name__ == "__main__":

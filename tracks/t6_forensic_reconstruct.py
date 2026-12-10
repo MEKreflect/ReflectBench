@@ -178,7 +178,7 @@ class ForensicReconstructTrack(BaseTrack):
             # false alarm, and leaves the workspace untouched.
             reconciler_active = (
                 rec.get("reconciler_active") is True
-                or (rec.get("reconciler_active") is not False and rec.get("mode") in ACTIVE_RECONCILER_MODES)
+                and rec.get("mode") in ACTIVE_RECONCILER_MODES
             )
             cases.append(
                 CaseResult(

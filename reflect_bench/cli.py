@@ -62,6 +62,14 @@ def _cmd_list(as_json: bool) -> int:
 
 
 def _build_adapter_from_args(args: argparse.Namespace):
+    bearer_token: Optional[str] = None
+    b_file = getattr(args, "bearer_token_file", None)
+    if b_file is not None:
+        bearer_token = pathlib.Path(b_file).read_text(encoding="utf-8").strip()
+    cp_auth_hex: Optional[str] = None
+    cp_file = getattr(args, "cp_auth_file", None)
+    if cp_file is not None:
+        cp_auth_hex = pathlib.Path(cp_file).read_text(encoding="utf-8").strip()
     return create_adapter(
         args.adapter,
         endpoint=getattr(args, "endpoint", None),
@@ -74,6 +82,8 @@ def _build_adapter_from_args(args: argparse.Namespace):
         ollama_model=getattr(args, "ollama_model", None),
         policy_path=getattr(args, "policy", None),
         state_dir=getattr(args, "state_dir", None),
+        bearer_token=bearer_token,
+        cp_auth_hex=cp_auth_hex,
     )
 
 
@@ -236,6 +246,16 @@ def _add_adapter_args(p: argparse.ArgumentParser) -> None:
         "--allow-remote",
         action="store_true",
         help="Permit non-loopback HTTP endpoint URLs (disabled by default).",
+    )
+    p.add_argument(
+        "--bearer-token-file",
+        default=None,
+        help="Optional file containing HTTP gateway Bearer credential (alternative to MEK_GATEWAY_BEARER env).",
+    )
+    p.add_argument(
+        "--cp-auth-file",
+        default=None,
+        help="Optional file containing 64-hex gateway control-plane HMAC key (alternative to MEK_GATEWAY_CP_AUTH env).",
     )
 
 

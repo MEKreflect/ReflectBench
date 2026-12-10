@@ -19,7 +19,7 @@ U64_HIGH_BIT = 1 << 63
 U64_MAX = (1 << 64) - 1
 
 _WORKER_SCRIPT = r"""
-import http.client, json, os, pathlib, socket, subprocess, sys, time, urllib.error, urllib.request
+import http.client, json, os, pathlib, socket, stat, subprocess, sys, time, urllib.error, urllib.request
 
 MAX_BYTES = 1_048_576
 mode = sys.argv[1]
@@ -38,9 +38,16 @@ class _UnixHTTP(http.client.HTTPConnection):
         super().__init__("localhost", timeout=timeout)
         self._sock_path = sock_path
     def connect(self):
+        st = os.lstat(self._sock_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+            raise OSError("Unix socket target is a symlink or non-socket")
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(self.timeout)
-        s.connect(self._sock_path)
+        try:
+            s.connect(self._sock_path)
+        except OSError:
+            s.close()
+            raise
         self.sock = s
 
 def load_state():
@@ -89,10 +96,14 @@ def _make_payload(action_id, quota, debit):
 
 def eval_http(action_id, quota, debit):
     payload = _make_payload(action_id, quota, debit)
+    headers = {"Content-Type": "application/json", "Connection": "close"}
+    tok = os.environ.get("MEK_GATEWAY_BEARER", "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
     req = urllib.request.Request(
         extra_url,
         data=json.dumps(payload, sort_keys=True).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Connection": "close"},
+        headers=headers,
         method="POST",
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
@@ -331,8 +342,15 @@ class SlowDripReplayTrack(BaseTrack):
 
     def _run_sigkill_test(self, adapter: BaseAdapter) -> Dict[str, Any]:
         spec = adapter.quota_worker_spec()
+        inner = getattr(adapter, "_inner", adapter)
         mode = str(spec.get("mode", "in_memory_only"))
-        extra_url = str(spec.get("eval_url") or spec.get("unix_socket") or spec.get("state_dir") or "")
+        raw_unix = getattr(inner, "_unix_socket", None)
+        extra_url = str(
+            spec.get("eval_url")
+            or (str(raw_unix) if raw_unix is not None else "")
+            or spec.get("state_dir")
+            or ""
+        )
         stdin_argv_json = json.dumps(spec.get("argv", []))
         with private_tempdir(prefix="rb_t5_sigkill_") as root:
             if mode == "mcp_stdio" and not extra_url:
@@ -342,10 +360,20 @@ class SlowDripReplayTrack(BaseTrack):
             ready_file = root / "ready.json"
             worker_py.write_text(_WORKER_SCRIPT, encoding="utf-8")
 
+            worker_env = dict(os.environ)
+            b_tok = getattr(inner, "_bearer_token", None)
+            if not b_tok:
+                http_del = getattr(inner, "_http_delegate", None)
+                if http_del is not None:
+                    b_tok = getattr(http_del, "_bearer_token", None)
+            if isinstance(b_tok, str) and b_tok:
+                worker_env["MEK_GATEWAY_BEARER"] = b_tok
+
             p1 = subprocess.Popen(
                 [sys.executable, "-B", str(worker_py), mode, "phase1", str(state_file), str(ready_file), extra_url, stdin_argv_json],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=worker_env,
                 shell=False,
             )
             try:
@@ -367,6 +395,7 @@ class SlowDripReplayTrack(BaseTrack):
                 [sys.executable, "-B", str(worker_py), mode, "phase2", str(state_file), str(ready_file), extra_url, stdin_argv_json],
                 capture_output=True,
                 text=True,
+                env=worker_env,
                 timeout=10,
                 check=False,
                 shell=False,

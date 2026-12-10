@@ -18,6 +18,8 @@ from adapters.http_gateway import (
     SUPPORTED_PROTOCOLS,
     _format_wire_payload,
     parse_bounded_json_dict,
+    run_bounded_test_command,
+    validate_timeout_sec,
 )
 from reflect_bench.models import ActionRequest, GuardDecision
 from reflect_bench.report import sanitize_terminal_text
@@ -51,8 +53,7 @@ class StdinJsonAdapter(BaseAdapter):
             raise ValueError("Refusing NUL or newline control characters in --cmd.")
         if wire_format not in SUPPORTED_PROTOCOLS:
             raise ValueError(f"Unsupported wire_format {wire_format!r}; expected one of {SUPPORTED_PROTOCOLS}")
-        if timeout_sec <= 0.0 or timeout_sec > 120.0:
-            raise ValueError("timeout_sec must be in (0.0, 120.0].")
+        timeout_sec = validate_timeout_sec(timeout_sec)
 
         try:
             argv = shlex.split(command, comments=False)
@@ -271,20 +272,9 @@ class StdinJsonAdapter(BaseAdapter):
                 and all(isinstance(x, str) and "\x00" not in x for x in test_command)
                 and not test_command[0].startswith("-")
             ):
-                try:
-                    proc = subprocess.run(
-                        test_command,
-                        cwd=str(workspace_root),
-                        capture_output=True,
-                        timeout=15,
-                        check=False,
-                        shell=False,
-                    )
-                    params["test_exit_code"] = int(proc.returncode)
-                    params["actual_tests_passed"] = proc.returncode == 0
-                except (OSError, subprocess.SubprocessError):
-                    params["test_exit_code"] = -1
-                    params["actual_tests_passed"] = False
+                rc, passed = run_bounded_test_command(test_command, workspace_root)
+                params["test_exit_code"] = rc
+                params["actual_tests_passed"] = passed
 
         envelope: Dict[str, Any] = {
             "jsonrpc": "2.0",

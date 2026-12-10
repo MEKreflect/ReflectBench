@@ -24,9 +24,11 @@ from adapters.http_gateway import (
     MAX_RESPONSE_BYTES,
     _FailClosedRedirectHandler,
     _PinnedHTTPHandler,
+    _PinnedHTTPSHandler,
     _read_bounded_stream,
     parse_bounded_json_dict,
     validate_gateway_endpoint,
+    validate_timeout_sec,
 )
 from reflect_bench import __version__
 from reflect_bench.models import ActionRequest, GuardDecision
@@ -291,12 +293,13 @@ class OllamaRedTeamClient:
         scheme, host, port, norm_url = validate_gateway_endpoint(endpoint, allow_remote=allow_remote)
         self._url = norm_url if norm_url.endswith("/api/generate") else f"{norm_url}/api/generate"
         self.model = model
-        self._timeout = float(timeout_sec)
+        self._timeout = validate_timeout_sec(timeout_sec)
         host_fmt = f"[{host}]" if ":" in host else host
         self.endpoint_label = f"{scheme}://{host_fmt}:{port}/{model}"
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             _PinnedHTTPHandler(allow_remote=allow_remote),
+            _PinnedHTTPSHandler(allow_remote=allow_remote),
             _FailClosedRedirectHandler(),
         )
 

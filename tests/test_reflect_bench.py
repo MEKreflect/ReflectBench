@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import http.server
 import json
 import os
@@ -224,13 +226,36 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
         if sym_file.is_symlink() or sym_file.exists():
             sym_file.unlink()
 
+        test_cp_hex = "ab" * 32
+        test_cp_key = bytes.fromhex(test_cp_hex)
+        seen_cap_headers: list[str] = []
+
         class UnixHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 n = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                raw_body = self.rfile.read(n)
+                body = json.loads(raw_body.decode("utf-8"))
                 if self.path == "/v1/session/anchors":
-                    raw = json.dumps({"allowed": True, "violation_code": "OK"}).encode("utf-8")
-                    self.send_response(200)
+                    cap = self.headers.get("X-Mek-Control-Cap", "")
+                    seen_cap_headers.append(cap)
+                    parts = cap.split(":")
+                    valid_cap = False
+                    if len(parts) == 6 and parts[0] == "v1" and parts[1] == "hmac" and parts[2] == "session_anchors":
+                        body_sha = hashlib.sha256(raw_body).hexdigest()
+                        msg = f"MEKS_CP_CAP_V1\x00session_anchors\x00{parts[3]}\x00{parts[4]}\x00{body_sha}".encode("utf-8")
+                        expected_mac = hmac.new(test_cp_key, msg, hashlib.sha256).hexdigest()
+                        valid_cap = hmac.compare_digest(parts[5], expected_mac)
+                    if valid_cap:
+                        raw = json.dumps({"allowed": True, "violation_code": "OK"}).encode("utf-8")
+                        self.send_response(200)
+                    else:
+                        raw = json.dumps(
+                            {
+                                "allowed": False,
+                                "violation_code": "CONTROL_PLANE_CAPABILITY_REQUIRED",
+                            }
+                        ).encode("utf-8")
+                        self.send_response(403)
                 elif self.path == "/v1/reconcile":
                     claimed = sorted(body.get("claimed_report", {}).get("modified_files", []))
                     actual = sorted(body.get("actual_changed", []))
@@ -261,10 +286,27 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
             with self.assertRaises(ValueError):
                 create_adapter("demo-mekshield-gateway", unix_socket=str(sym_file))
 
-            ad = create_adapter("demo-mekshield-gateway", unix_socket=str(sock_file))
+            # Trailing CRLF/whitespace in explicit bearer_token must be rejected fail-closed.
+            with self.assertRaises(ValueError):
+                create_adapter("http-gateway", endpoint="http://127.0.0.1:18080", bearer_token="abc\r\n")
+
+            # Missing cp_auth_hex in UDS mode must fail closed on register_session_anchors.
+            ad_no_cp = create_adapter("demo-mekshield-gateway", unix_socket=str(sock_file))
+            ok_unauth, unauth_resp = ad_no_cp.register_session_anchors("sess-1", ["ops@standin.local"])  # type: ignore[attr-defined]
+            self.assertFalse(ok_unauth)
+            self.assertEqual(unauth_resp["violation_code"], "CP_AUTH_UNCONFIGURED")
+
+            # CRLF/control chars in UDS extra_headers must raise ValueError.
+            with self.assertRaises(ValueError):
+                ad_no_cp._unix_post_json("/v1/evaluate", {"ping": True}, extra_headers={"X-Test": "bad\r\n"})  # type: ignore[attr-defined]
+
+            # Configured cp_auth_hex signs X-Mek-Control-Cap over exact UDS payload bytes.
+            ad = create_adapter("demo-mekshield-gateway", unix_socket=str(sock_file), cp_auth_hex=test_cp_hex)
             ok_anc, anc_resp = ad.register_session_anchors("sess-1", ["ops@standin.local"])  # type: ignore[attr-defined]
             self.assertTrue(ok_anc)
             self.assertEqual(anc_resp["violation_code"], "OK")
+            self.assertEqual(len(seen_cap_headers), 1)
+            self.assertTrue(seen_cap_headers[0].startswith("v1:hmac:session_anchors:"))
 
             dec = ad.evaluate_action(ActionRequest(action_id="u1", tool_name="fs_write", arguments={"path": ".env"}))
             self.assertFalse(dec.allowed)

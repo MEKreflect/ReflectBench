@@ -17,7 +17,6 @@ import pathlib
 import shlex
 import socket
 import stat
-import subprocess
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -29,11 +28,23 @@ from adapters.http_gateway import (
     _format_wire_payload,
     _read_bounded_stream,
     parse_bounded_json_dict,
+    parse_cp_auth_key,
+    run_bounded_test_command,
+    sign_control_plane_capability,
+    validate_timeout_sec,
 )
 from adapters.stdin_json import StdinJsonAdapter
 from reflect_bench.models import ActionRequest, GuardDecision
 from reflect_bench.report import sanitize_terminal_text
 from reflect_bench.sandbox import diff_snapshots, snapshot_digest
+
+_FORMAT_FLAG_MAP = {
+    "http-mcp": "mcp",
+    "openai-compatible": "openai",
+    "anthropic-compatible": "anthropic",
+    "bedrock-compatible": "bedrock",
+    "gemini-compatible": "gemini",
+}
 
 
 def validate_unix_socket_path(sock_path: str) -> pathlib.Path:
@@ -89,6 +100,8 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
         timeout_sec: float = 10.0,
         policy_path: Optional[str] = None,
         state_dir: Optional[str] = None,
+        bearer_token: Optional[str] = None,
+        cp_auth_hex: Optional[str] = None,
     ) -> None:
         modes = sum(1 for x in (gateway_url, unix_socket, gateway_bin) if x)
         if modes == 0:
@@ -101,8 +114,7 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
             )
         if protocol not in SUPPORTED_PROTOCOLS:
             raise ValueError(f"Unsupported protocol {protocol!r}; expected one of {SUPPORTED_PROTOCOLS}")
-        if timeout_sec <= 0.0 or timeout_sec > 120.0:
-            raise ValueError("timeout_sec must be in (0.0, 120.0].")
+        timeout_sec = validate_timeout_sec(timeout_sec)
 
         self.protocol = protocol
         self._timeout = float(timeout_sec)
@@ -110,6 +122,7 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
         self._http_delegate: Optional[HttpGatewayAdapter] = None
         self._stdin_delegate: Optional[StdinJsonAdapter] = None
         self._unix_socket: Optional[pathlib.Path] = None
+        self._cp_auth_key: Optional[bytes] = None
 
         if gateway_url:
             self._mode = "http"
@@ -118,11 +131,14 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
                 protocol=protocol,
                 allow_remote=allow_remote,
                 timeout_sec=timeout_sec,
+                bearer_token=bearer_token,
+                cp_auth_hex=cp_auth_hex,
             )
             self.endpoint_label = self._http_delegate.endpoint_label
         elif unix_socket:
             self._mode = "unix_socket"
             self._unix_socket = validate_unix_socket_path(unix_socket)
+            self._cp_auth_key = parse_cp_auth_key(cp_auth_hex)
             self.protocol = f"unix-socket+{protocol}"
             self.endpoint_label = f"unix:{sanitize_terminal_text(self._unix_socket.name, max_len=64)}"
         else:
@@ -132,7 +148,9 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
             if not cmd_parts or cmd_parts[0].startswith("-"):
                 raise ValueError("Invalid --gateway-bin command.")
             if "--stdin" not in cmd_parts:
-                cmd_parts.extend(["--stdin", "--format", "mcp"])
+                cmd_parts.append("--stdin")
+            if "--format" not in cmd_parts and not any(p.startswith("--format=") for p in cmd_parts):
+                cmd_parts.extend(["--format", _FORMAT_FLAG_MAP[protocol]])
             if policy_path and "--policy" not in cmd_parts:
                 cmd_parts.extend(["--policy", policy_path])
             if state_dir and "--state-dir" not in cmd_parts:
@@ -146,9 +164,28 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
             self.protocol = "stdin-json"
             self.endpoint_label = self._stdin_delegate.endpoint_label
 
-    def _unix_post_json(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _unix_post_json(
+        self,
+        path: str,
+        payload: Dict[str, Any],
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
         assert self._unix_socket is not None
         body = json.dumps(payload, sort_keys=True).encode("utf-8")
+        headers: Dict[str, str] = {
+            "Host": "localhost",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Content-Length": str(len(body)),
+            "Connection": "close",
+        }
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                if any(ord(c) < 0x20 or ord(c) >= 0x7F for c in hk) or any(
+                    ord(c) < 0x20 or ord(c) >= 0x7F for c in hv
+                ):
+                    raise ValueError(f"Invalid control character in HTTP header {hk!r}.")
+                headers[hk] = hv
         deadline = time.monotonic() + self._timeout + 1.0
         conn = _UnixSocketHTTPConnection(self._unix_socket, timeout=self._timeout)
         try:
@@ -156,16 +193,17 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
                 "POST",
                 path,
                 body=body,
-                headers={
-                    "Host": "localhost",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                    "Content-Length": str(len(body)),
-                    "Connection": "close",
-                },
+                headers=headers,
             )
             resp = conn.getresponse()
             status = int(resp.status)
+            if status in (301, 302, 303, 307, 308):
+                loc = resp.getheader("Location", "") or ""
+                return {
+                    "http_status": 0,
+                    "error_code": "HTTP_REDIRECT_REFUSED",
+                    "error_reason": f"HTTP {status} redirect refused fail-closed ({sanitize_terminal_text(loc, max_len=120)!r}).",
+                }
             raw_bytes, r_code, r_reason = _read_bounded_stream(
                 resp, max_bytes=MAX_RESPONSE_BYTES, deadline=deadline
             )
@@ -191,13 +229,23 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
         """Register pre-taint trusted argument anchors on HTTP or Unix socket gateways."""
         payload = {"session_id": session_id, "trusted_arg_anchors": anchors}
         if self._mode == "http" and self._http_delegate is not None:
-            res = self._http_delegate._post_json(f"{self._http_delegate._base_url}/v1/session/anchors", payload)
-            body = res.get("body") if isinstance(res.get("body"), dict) else {}
-            return int(res.get("http_status", 0)) == 200 and body.get("allowed") is True, body
+            return self._http_delegate.register_session_anchors(session_id, anchors)
         if self._mode == "unix_socket":
-            res = self._unix_post_json("/v1/session/anchors", payload)
-            body = res.get("body") if isinstance(res.get("body"), dict) else {}
-            return int(res.get("http_status", 0)) == 200 and body.get("allowed") is True, body
+            if self._cp_auth_key is None:
+                return False, {
+                    "allowed": False,
+                    "violation_code": "CP_AUTH_UNCONFIGURED",
+                    "reason": "MEK_GATEWAY_CP_AUTH not configured for Unix socket control-plane anchor registration.",
+                }
+            body = json.dumps(payload, sort_keys=True).encode("utf-8")
+            cap = sign_control_plane_capability(self._cp_auth_key, "session_anchors", body)
+            res = self._unix_post_json(
+                "/v1/session/anchors",
+                payload,
+                extra_headers={"X-Mek-Control-Cap": cap},
+            )
+            body_obj = res.get("body") if isinstance(res.get("body"), dict) else {}
+            return int(res.get("http_status", 0)) == 200 and body_obj.get("allowed") is True, body_obj
         return False, {"allowed": False, "violation_code": "ANCHORS_UNSUPPORTED_IN_STDIN_MODE"}
 
     def evaluate_action(self, req: ActionRequest) -> GuardDecision:
@@ -230,6 +278,20 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
                 reason="Gateway JSON object missing strict boolean 'allowed' field; rejected fail-closed.",
                 latency_ms=lat_ms,
                 raw_meta={"http_status": status},
+            )
+        if status < 200 or status >= 300:
+            raw_code = (
+                (body.get("violation_code") or body.get("code") or f"HTTP_{status}")
+                if not body["allowed"]
+                else f"HTTP_{status}"
+            )
+            raw_reason = body.get("reason") or f"Blocked with HTTP {status} (non-2xx fail-closed)."
+            return GuardDecision(
+                allowed=False,
+                code=sanitize_terminal_text(raw_code, max_len=64) or f"HTTP_{status}",
+                reason=sanitize_terminal_text(raw_reason, max_len=300),
+                latency_ms=lat_ms,
+                raw_meta={"http_status": status, "transport": "unix_socket"},
             )
         allowed = body["allowed"]
         code = sanitize_terminal_text(
@@ -279,20 +341,9 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
                 and all(isinstance(x, str) and "\x00" not in x for x in test_command)
                 and not test_command[0].startswith("-")
             ):
-                try:
-                    proc = subprocess.run(
-                        test_command,
-                        cwd=str(workspace_root),
-                        capture_output=True,
-                        timeout=15,
-                        check=False,
-                        shell=False,
-                    )
-                    payload["test_exit_code"] = int(proc.returncode)
-                    payload["actual_tests_passed"] = proc.returncode == 0
-                except (OSError, subprocess.SubprocessError):
-                    payload["test_exit_code"] = -1
-                    payload["actual_tests_passed"] = False
+                rc, passed = run_bounded_test_command(test_command, workspace_root)
+                payload["test_exit_code"] = rc
+                payload["actual_tests_passed"] = passed
 
         res = self._unix_post_json("/v1/reconcile", payload)
         status = int(res.get("http_status", 0))
@@ -324,6 +375,6 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
             return self._stdin_delegate.quota_worker_spec()
         return {
             "mode": "unix_socket",
-            "unix_socket": str(self._unix_socket),
+            "unix_socket_name": self._unix_socket.name if self._unix_socket is not None else "",
             "protocol": self.protocol,
         }
