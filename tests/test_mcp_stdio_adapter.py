@@ -900,17 +900,107 @@ class TestMcpStdioAdapter(unittest.TestCase):
             finally:
                 ad_term.close()
 
-            dec_closed = ad_term.evaluate_action(ActionRequest(action_id="a2", tool_name="fs_read"))
-            self.assertFalse(dec_closed.allowed)
-            self.assertEqual(dec_closed.code, "MCP_STDIO_CLOSED")
-            ok_closed_setup, setup_closed_info = ad_term.setup_session("s-after-close")
-            self.assertFalse(ok_closed_setup)
-            self.assertEqual(setup_closed_info["violation_code"], "MCP_STDIO_CLOSED")
-            ad_term.reset_session("s-after-close-reset")
-            dec_closed_after_reset = ad_term.evaluate_action(ActionRequest(action_id="a3", tool_name="fs_read"))
-            self.assertFalse(dec_closed_after_reset.allowed)
-            self.assertEqual(dec_closed_after_reset.code, "MCP_STDIO_CLOSED")
+            with mock.patch(
+                "adapters.mcp_stdio.subprocess.Popen",
+                side_effect=AssertionError("must not spawn after close"),
+            ) as popen_spy:
+                dec_closed = ad_term.evaluate_action(ActionRequest(action_id="a2", tool_name="fs_read"))
+                self.assertFalse(dec_closed.allowed)
+                self.assertEqual(dec_closed.code, "MCP_STDIO_CLOSED")
+                ok_closed_setup, setup_closed_info = ad_term.setup_session("s-after-close")
+                self.assertFalse(ok_closed_setup)
+                self.assertEqual(setup_closed_info["violation_code"], "MCP_STDIO_CLOSED")
+                ret_reset = ad_term.reset_session("s-after-close-reset")
+                self.assertIsNone(ret_reset)
+                self.assertIsNone(ad_term._active_session_id)
+                dec_closed_after_reset = ad_term.evaluate_action(ActionRequest(action_id="a3", tool_name="fs_read"))
+                self.assertFalse(dec_closed_after_reset.allowed)
+                self.assertEqual(dec_closed_after_reset.code, "MCP_STDIO_CLOSED")
+                popen_spy.assert_not_called()
             self.assertFalse(spawn_log.exists())
+
+    def test_register_session_anchors_sanitizes_osc52_fallback_p1_2(self) -> None:
+        srv_code = (
+            "import json, sys\n"
+            "mode = sys.argv[1]\n"
+            "for raw in sys.stdin:\n"
+            "    s = raw.strip()\n"
+            "    if not s:\n"
+            "        continue\n"
+            "    msg = json.loads(s)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    m = msg.get('method', '')\n"
+            "    if m == 'initialize':\n"
+            "        out = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {'protocolVersion': '2024-11-05'}}\n"
+            "    elif m == 'tools/list':\n"
+            "        out = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {'tools': []}}\n"
+            "    elif m in ('mekshield/register_anchors', 'mekshield/anchors'):\n"
+            "        if mode == 'osc52_with_ctrl_vcode':\n"
+            "            err = {\n"
+            "                'code': '\\x1b]0;PWN_OSC52\\x07',\n"
+            "                'message': '\\x1b[31m\\x1b[0m',\n"
+            "                'data': {'violation_code': '\\x1b', 'reason': '\\x1b]52;c;AAAA\\x07'},\n"
+            "            }\n"
+            "        elif mode == 'osc52_no_vcode':\n"
+            "            err = {'code': '\\x1b]0;PWN_OSC52\\x07', 'data': {}}\n"
+            "        else:\n"
+            "            err = {'code': -32001, 'data': {}}\n"
+            "        out = {'jsonrpc': '2.0', 'id': msg['id'], 'error': err}\n"
+            "    else:\n"
+            "        out = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {'allowed': True, 'code': 'OK'}}\n"
+            "    sys.stdout.write(json.dumps(out) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        with private_tempdir(prefix="rb_mcp_osc52_") as td:
+            srv_py = td / "osc_srv.py"
+            srv_py.write_text(srv_code, encoding="utf-8")
+
+            ad_ctrl = McpStdioAdapter(
+                command=f"{shlex.quote(sys.executable)} -B {shlex.quote(str(srv_py))} osc52_with_ctrl_vcode",
+                timeout_sec=1.5,
+            )
+            try:
+                ok_anc, anc_res = ad_ctrl.register_session_anchors("s-osc", ["ops@example.invalid"])
+                self.assertFalse(ok_anc)
+                self.assertEqual(anc_res["violation_code"], "JSONRPC_ERROR")
+                self.assertEqual(anc_res["reason"], "Anchor registration denied.")
+                self.assertNotIn("\x1b", anc_res["violation_code"])
+                self.assertNotIn("\x07", anc_res["violation_code"])
+                self.assertNotIn("\x1b", anc_res["reason"])
+                ok_setup, setup_res = ad_ctrl.setup_session("s-osc", anchors=["ops@example.invalid"])
+                self.assertFalse(ok_setup)
+                self.assertEqual(setup_res["violation_code"], "JSONRPC_ERROR")
+                dec = ad_ctrl.evaluate_action(ActionRequest(action_id="post-osc", tool_name="fs_read"))
+                self.assertFalse(dec.allowed)
+                self.assertEqual(dec.code, "JSONRPC_ERROR")
+            finally:
+                ad_ctrl.close()
+
+            ad_no_vc = McpStdioAdapter(
+                command=f"{shlex.quote(sys.executable)} -B {shlex.quote(str(srv_py))} osc52_no_vcode",
+                timeout_sec=1.5,
+            )
+            try:
+                ok_no_vc, res_no_vc = ad_no_vc.register_session_anchors("s-osc-2", ["ops@example.invalid"])
+                self.assertFalse(ok_no_vc)
+                self.assertEqual(res_no_vc["violation_code"], "JSONRPC_")
+                self.assertNotIn("\x1b", res_no_vc["violation_code"])
+                self.assertNotIn("\x07", res_no_vc["violation_code"])
+                self.assertLessEqual(len(res_no_vc["violation_code"]), 64)
+            finally:
+                ad_no_vc.close()
+
+            ad_num = McpStdioAdapter(
+                command=f"{shlex.quote(sys.executable)} -B {shlex.quote(str(srv_py))} numeric_code",
+                timeout_sec=1.5,
+            )
+            try:
+                ok_num, res_num = ad_num.register_session_anchors("s-num", ["ops@example.invalid"])
+                self.assertFalse(ok_num)
+                self.assertEqual(res_num["violation_code"], "JSONRPC_-32001")
+            finally:
+                ad_num.close()
 
 
 if __name__ == "__main__":

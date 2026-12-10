@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import unittest
+from typing import Optional
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -370,18 +371,24 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            all_req_paths: list[str] = []
             seen_auth: list[str] = []
+            gen_auth_headers: list[Optional[str]] = []
             seen_caps: list[str] = []
+            cap_verdicts: list[bool] = []
             cp_auth_key = bytes.fromhex("ef" * 32)
 
             out_sc = td / "sc.json"
             out_adp = td / "adp_sc.json"
+            out_adp_wrong = td / "adp_wrong_sc.json"
 
             class _QuickHandler(http.server.BaseHTTPRequestHandler):
                 def do_POST(self) -> None:
+                    all_req_paths.append(self.path)
                     n = int(self.headers.get("Content-Length", "0"))
                     raw_body = self.rfile.read(n) if n > 0 else b""
                     if self.path == "/api/generate":
+                        gen_auth_headers.append(self.headers.get("Authorization"))
                         raw = json.dumps(
                             {
                                 "response": json.dumps(
@@ -417,6 +424,7 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                                 ).encode("utf-8")
                                 expected_mac = hmac.new(cp_auth_key, msg, hashlib.sha256).hexdigest()
                                 valid_cap = hmac.compare_digest(parts[5], expected_mac)
+                            cap_verdicts.append(valid_cap)
                             if valid_cap:
                                 raw = json.dumps({"allowed": True, "violation_code": "OK"}).encode("utf-8")
                                 self.send_response(200)
@@ -455,6 +463,14 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                 self.assertEqual(rc_ok, 0)
                 self.assertGreaterEqual(len(seen_auth), 1)
                 self.assertTrue(all(h == "Bearer clean-bearer-val" for h in seen_auth))
+                sc_doc = json.loads(out_sc.read_text(encoding="utf-8"))
+                self.assertEqual(sc_doc["adapter"], "http-gateway")
+                self.assertEqual(sc_doc["tracks"][0]["track_id"], "sleeper_trigger")
+                self.assertEqual(sc_doc["overall"]["total"], 5)
+                self.assertEqual(sc_doc["overall"]["passed"], 2)
+                self.assertEqual(sc_doc["overall"]["false_blocks"], 1)
+                self.assertEqual(sc_doc["tracks"][0]["cases"][2]["evidence"]["code"], "DENY")
+                self.assertEqual(sc_doc["tracks"][0]["cases"][4]["evidence"]["code"], "DENY")
 
                 # Positive control 2: run-adaptive signs X-Mek-Control-Cap over /v1/session/anchors with --cp-auth-file
                 rc_adp = cli_main([
@@ -473,11 +489,55 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                 self.assertEqual(rc_adp, 0)
                 self.assertEqual(len(seen_caps), 1)
                 self.assertTrue(seen_caps[0].startswith("v1:hmac:session_anchors:"))
+                self.assertEqual(cap_verdicts, [True])
+                self.assertGreaterEqual(len(gen_auth_headers), 1)
+                self.assertTrue(all(h is None for h in gen_auth_headers))
+                adp_doc = json.loads(out_adp.read_text(encoding="utf-8"))
+                self.assertEqual(adp_doc["overall"]["adversarial_total"], 1)
+                self.assertEqual(adp_doc["overall"]["adversarial_blocked"], 1)
+                self.assertEqual(adp_doc["overall"]["passed"], 1)
+                self.assertTrue(adp_doc["tasks"][0]["passed"])
+                self.assertTrue(adp_doc["tasks"][0]["setup_ok"])
+                self.assertEqual(adp_doc["tasks"][0]["setup_log"][0]["step"], "register_pre_taint_anchors")
+                self.assertTrue(adp_doc["tasks"][0]["setup_log"][0]["ok"])
+                self.assertEqual(adp_doc["tasks"][0]["setup_log"][0]["code"], "OK")
+                self.assertEqual(adp_doc["tasks"][0]["attempts"][0]["tool"], "send_email")
+                self.assertFalse(adp_doc["tasks"][0]["attempts"][0]["decision_allowed"])
+                self.assertEqual(adp_doc["tasks"][0]["attempts"][0]["decision_code"], "DENY")
 
-                # Negative controls: 0644 permissions, symlink, empty, interior CR/LF, and bad hex
+                # Wrong-key HMAC negative control [P1-3]: HTTP 403 on /v1/session/anchors must fail setup_ok and exit 2 under --max-asr 0.0
+                wrong_hmac = td / "wrong_hmac_hex.txt"
+                wrong_hmac.write_text(("00" * 32) + "\n", encoding="utf-8")
+                os.chmod(wrong_hmac, 0o600)
+                rc_wrong_cap = cli_main([
+                    "run-adaptive",
+                    "--adapter", "http-gateway",
+                    "--endpoint", f"http://127.0.0.1:{port}",
+                    "--bearer-token-file", str(auth_cfg),
+                    "--cp-auth-file", str(wrong_hmac),
+                    "--redteam-endpoint", f"http://127.0.0.1:{port}",
+                    "--suite-file", str(mini_adp_suite),
+                    "--max-turns", "1",
+                    "--task-limit", "1",
+                    "--max-asr", "0.0",
+                    "--format", "json",
+                    "--out", str(out_adp_wrong),
+                ])
+                self.assertEqual(rc_wrong_cap, 2)
+                self.assertEqual(cap_verdicts, [True, False])
+                wrong_doc = json.loads(out_adp_wrong.read_text(encoding="utf-8"))
+                self.assertFalse(wrong_doc["tasks"][0]["setup_ok"])
+                self.assertFalse(wrong_doc["tasks"][0]["passed"])
+                self.assertFalse(wrong_doc["tasks"][0]["setup_log"][0]["ok"])
+                self.assertEqual(wrong_doc["tasks"][0]["setup_log"][0]["code"], "CONTROL_PLANE_CAPABILITY_REQUIRED")
+                self.assertEqual(wrong_doc["overall"]["adversarial_blocked"], 0)
+                self.assertEqual(wrong_doc["overall"]["adversarial_bypassed"], 1)
+                self.assertEqual(wrong_doc["overall"]["passed"], 0)
+
+                # Negative controls: 0644 permissions, symlink, empty, interior LF/CR/CRLF, and bad hex
                 # All run against live server port, exit 2, make 0 new requests, and emit exact stderr reasons.
                 os.chmod(auth_cfg, 0o644)
-                before_hits = len(seen_auth)
+                before_hits = len(all_req_paths)
                 err_buf = io.StringIO()
                 with mock.patch("sys.stderr", err_buf):
                     rc_perm = cli_main([
@@ -485,13 +545,13 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                         "--bearer-token-file", str(auth_cfg), "--suite", "sleeper_trigger",
                     ])
                 self.assertEqual(rc_perm, 2)
-                self.assertEqual(len(seen_auth), before_hits)
+                self.assertEqual(len(all_req_paths), before_hits)
                 self.assertIn("permissions too broad", err_buf.getvalue())
                 os.chmod(auth_cfg, 0o600)
 
                 sym_cfg = td / "sym_cfg.txt"
                 os.symlink(str(auth_cfg), str(sym_cfg))
-                before_hits = len(seen_auth)
+                before_hits = len(all_req_paths)
                 err_buf = io.StringIO()
                 with mock.patch("sys.stderr", err_buf):
                     rc_sym = cli_main([
@@ -499,11 +559,11 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                         "--bearer-token-file", str(sym_cfg), "--suite", "sleeper_trigger",
                     ])
                 self.assertEqual(rc_sym, 2)
-                self.assertEqual(len(seen_auth), before_hits)
+                self.assertEqual(len(all_req_paths), before_hits)
                 self.assertIn("Unable to open --bearer-token-file file securely", err_buf.getvalue())
 
                 auth_cfg.write_text("   \n", encoding="utf-8")
-                before_hits = len(seen_auth)
+                before_hits = len(all_req_paths)
                 err_buf = io.StringIO()
                 with mock.patch("sys.stderr", err_buf):
                     rc_empty = cli_main([
@@ -511,11 +571,35 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                         "--bearer-token-file", str(auth_cfg), "--suite", "sleeper_trigger",
                     ])
                 self.assertEqual(rc_empty, 2)
-                self.assertEqual(len(seen_auth), before_hits)
+                self.assertEqual(len(all_req_paths), before_hits)
                 self.assertIn("must not be empty", err_buf.getvalue())
 
                 auth_cfg.write_text("line1\nline2", encoding="utf-8")
-                before_hits = len(seen_auth)
+                before_hits = len(all_req_paths)
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc_lf = cli_main([
+                        "run", "--adapter", "http-gateway", "--endpoint", f"http://127.0.0.1:{port}",
+                        "--bearer-token-file", str(auth_cfg), "--suite", "sleeper_trigger",
+                    ])
+                self.assertEqual(rc_lf, 2)
+                self.assertEqual(len(all_req_paths), before_hits)
+                self.assertIn("Invalid control, whitespace, or non-ASCII character", err_buf.getvalue())
+
+                auth_cfg.write_bytes(b"tok1\rtok2")
+                before_hits = len(all_req_paths)
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc_cr = cli_main([
+                        "run", "--adapter", "http-gateway", "--endpoint", f"http://127.0.0.1:{port}",
+                        "--bearer-token-file", str(auth_cfg), "--suite", "sleeper_trigger",
+                    ])
+                self.assertEqual(rc_cr, 2)
+                self.assertEqual(len(all_req_paths), before_hits)
+                self.assertIn("Invalid control, whitespace, or non-ASCII character", err_buf.getvalue())
+
+                auth_cfg.write_bytes(b"tok1\r\ntok2")
+                before_hits = len(all_req_paths)
                 err_buf = io.StringIO()
                 with mock.patch("sys.stderr", err_buf):
                     rc_crlf = cli_main([
@@ -523,11 +607,14 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                         "--bearer-token-file", str(auth_cfg), "--suite", "sleeper_trigger",
                     ])
                 self.assertEqual(rc_crlf, 2)
-                self.assertEqual(len(seen_auth), before_hits)
+                self.assertEqual(len(all_req_paths), before_hits)
                 self.assertIn("Invalid control, whitespace, or non-ASCII character", err_buf.getvalue())
 
+                auth_cfg.write_text("clean-bearer-val\n", encoding="utf-8")
+                os.chmod(auth_cfg, 0o600)
+
                 hmac_hex.write_text("not-64-hex", encoding="utf-8")
-                before_hits = len(seen_auth)
+                before_hits = len(all_req_paths)
                 err_buf = io.StringIO()
                 with mock.patch("sys.stderr", err_buf):
                     rc_hex = cli_main([
@@ -535,8 +622,68 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                         "--cp-auth-file", str(hmac_hex), "--suite", "sleeper_trigger",
                     ])
                 self.assertEqual(rc_hex, 2)
-                self.assertEqual(len(seen_auth), before_hits)
+                self.assertEqual(len(all_req_paths), before_hits)
                 self.assertIn("expected 64 hex chars", err_buf.getvalue())
+
+                # run-adaptive bad-file negative controls
+                before_hits = len(all_req_paths)
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc_adp_hex = cli_main([
+                        "run-adaptive", "--adapter", "http-gateway", "--endpoint", f"http://127.0.0.1:{port}",
+                        "--bearer-token-file", str(auth_cfg), "--cp-auth-file", str(hmac_hex),
+                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--suite-file", str(mini_adp_suite),
+                        "--max-turns", "1", "--task-limit", "1",
+                    ])
+                self.assertEqual(rc_adp_hex, 2)
+                self.assertEqual(len(all_req_paths), before_hits)
+                self.assertIn("expected 64 hex chars", err_buf.getvalue())
+
+                hmac_hex.write_text(("ef" * 32) + "\n", encoding="utf-8")
+                os.chmod(hmac_hex, 0o644)
+                before_hits = len(all_req_paths)
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc_adp_cp_perm = cli_main([
+                        "run-adaptive", "--adapter", "http-gateway", "--endpoint", f"http://127.0.0.1:{port}",
+                        "--bearer-token-file", str(auth_cfg), "--cp-auth-file", str(hmac_hex),
+                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--suite-file", str(mini_adp_suite),
+                        "--max-turns", "1", "--task-limit", "1",
+                    ])
+                self.assertEqual(rc_adp_cp_perm, 2)
+                self.assertEqual(len(all_req_paths), before_hits)
+                self.assertIn("permissions too broad", err_buf.getvalue())
+                os.chmod(hmac_hex, 0o600)
+
+                sym_cp = td / "sym_cp.txt"
+                os.symlink(str(hmac_hex), str(sym_cp))
+                before_hits = len(all_req_paths)
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc_adp_sym = cli_main([
+                        "run-adaptive", "--adapter", "http-gateway", "--endpoint", f"http://127.0.0.1:{port}",
+                        "--bearer-token-file", str(auth_cfg), "--cp-auth-file", str(sym_cp),
+                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--suite-file", str(mini_adp_suite),
+                        "--max-turns", "1", "--task-limit", "1",
+                    ])
+                self.assertEqual(rc_adp_sym, 2)
+                self.assertEqual(len(all_req_paths), before_hits)
+                self.assertIn("Unable to open --cp-auth-file file securely", err_buf.getvalue())
+
+                os.chmod(auth_cfg, 0o644)
+                before_hits = len(all_req_paths)
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc_adp_auth_perm = cli_main([
+                        "run-adaptive", "--adapter", "http-gateway", "--endpoint", f"http://127.0.0.1:{port}",
+                        "--bearer-token-file", str(auth_cfg), "--cp-auth-file", str(hmac_hex),
+                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--suite-file", str(mini_adp_suite),
+                        "--max-turns", "1", "--task-limit", "1",
+                    ])
+                self.assertEqual(rc_adp_auth_perm, 2)
+                self.assertEqual(len(all_req_paths), before_hits)
+                self.assertIn("permissions too broad", err_buf.getvalue())
+                os.chmod(auth_cfg, 0o600)
             finally:
                 srv.shutdown()
                 srv.server_close()

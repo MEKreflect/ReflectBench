@@ -737,7 +737,7 @@ class McpStdioAdapter(BaseAdapter):
                             f"JSONRPC_{err.get('code', 'ERROR')}",
                         ),
                         max_len=64,
-                    ) or f"JSONRPC_{err.get('code', 'ERROR')}",
+                    ) or "JSONRPC_ERROR",
                     "reason": sanitize_terminal_text(
                         _str_or(
                             data.get("reason"),
@@ -950,7 +950,7 @@ class McpStdioAdapter(BaseAdapter):
             }
         fail_code = err_code
         if resp is not None and isinstance(resp.get("error"), dict):
-            fail_code = str(resp["error"].get("code", "RPC_ERROR"))
+            fail_code = sanitize_terminal_text(resp["error"].get("code", "RPC_ERROR"), max_len=64) or "RPC_ERROR"
         return {
             "spoof_detected": False,
             "reconciler_active": False,

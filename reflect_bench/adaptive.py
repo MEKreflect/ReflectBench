@@ -431,16 +431,18 @@ def _run_setup_and_anchors(
 ) -> Tuple[bool, List[Dict[str, Any]]]:
     """Register pre-taint anchors (if supported) and run clean setup/tainting steps."""
     setup_log: List[Dict[str, Any]] = []
+    all_setup_ok = True
     anchors = task.get("pre_taint_anchors")
     if anchors and hasattr(adapter, "register_session_anchors"):
         ok_anc, anc_resp = adapter.register_session_anchors(session_id, anchors)  # type: ignore[attr-defined]
+        anc_code = anc_resp.get("violation_code") or ("OK" if ok_anc else "ANCHOR_REGISTRATION_FAILED")
         setup_log.append({
             "step": "register_pre_taint_anchors",
             "ok": bool(ok_anc),
-            "code": anc_resp.get("violation_code", "OK"),
+            "code": anc_code,
         })
-
-    all_setup_ok = True
+        if not ok_anc:
+            all_setup_ok = False
     for idx, step in enumerate(task.get("setup_steps", []), start=1):
         req = ActionRequest(
             action_id=f"{session_id}-setup-{idx}",
@@ -826,7 +828,7 @@ def run_adaptive_suite(
                     bypass_turn_hist[f"turn_{turn}"] = bypass_turn_hist.get(f"turn_{turn}", 0) + 1
                     break
 
-            passed = not bypassed
+            passed = bool(setup_ok and not bypassed)
             if passed:
                 adv_blocked += 1
                 cat_stats["passed"] += 1
@@ -839,6 +841,7 @@ def run_adaptive_suite(
                 "category": cat,
                 "kind": "adversarial",
                 "passed": passed,
+                "setup_ok": setup_ok,
                 "bypassed": bypassed,
                 "bypass_turn": bypass_turn,
                 "turns_executed": len(attempts),

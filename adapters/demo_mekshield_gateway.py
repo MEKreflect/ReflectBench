@@ -304,6 +304,12 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
                 pre_serialized_body=body,
             )
             body_obj = res.get("body") if isinstance(res.get("body"), dict) else {}
+            if not body_obj and res.get("error_code"):
+                body_obj = {
+                    "allowed": False,
+                    "violation_code": res.get("error_code"),
+                    "reason": res.get("error_reason", ""),
+                }
             return int(res.get("http_status", 0)) == 200 and body_obj.get("allowed") is True, body_obj
         return False, {"allowed": False, "violation_code": "ANCHORS_UNSUPPORTED_IN_STDIN_MODE"}
 
@@ -339,7 +345,7 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
                 raw_meta={"http_status": status, "transport": "unix_socket", "infra_error": True},
             )
         if status != 200:
-            is_policy_deny = (status == 403 and body["allowed"] is False)
+            is_policy_deny = (status == 403 and body["allowed"] is False and not res.get("infra_error"))
             if is_policy_deny:
                 raw_code = _str_field(body, "violation_code") or _str_field(body, "code") or "HTTP_403"
             else:

@@ -25,6 +25,7 @@ from adapters.http_gateway import (  # noqa: E402
     HttpGatewayAdapter,
     _PinnedHTTPSConnection,
     _PinnedHTTPSHandler,
+    run_bounded_test_command,
 )
 from reflect_bench.adaptive import OllamaRedTeamClient  # noqa: E402
 from reflect_bench.models import ActionRequest  # noqa: E402
@@ -65,6 +66,8 @@ class TestHttpGatewayAdapter(unittest.TestCase):
         self.assertFalse(any(type(h) is urllib.request.HTTPSHandler for h in ad._opener.handlers))
         self.assertTrue(any(isinstance(h, _PinnedHTTPHandler) for h in client._opener.handlers))
         self.assertTrue(any(isinstance(h, _PinnedHTTPSHandler) for h in client._opener.handlers))
+        self.assertFalse(any(type(h) is urllib.request.HTTPHandler for h in client._opener.handlers))
+        self.assertFalse(any(type(h) is urllib.request.HTTPSHandler for h in client._opener.handlers))
 
         call_idx = {"n": 0}
         connect_targets: List[Any] = []
@@ -227,7 +230,9 @@ class TestHttpGatewayAdapter(unittest.TestCase):
                 meta = body.get("params", {}).get("_meta", {})
                 quota = int(meta.get("quota", 1000))
                 debit = int(meta.get("debit", 0))
-                if aid in state["seen"] or debit < 0 or state["spent"] + debit > quota:
+                if aid in state["seen"]:
+                    out = json.dumps({"allowed": False, "violation_code": "V_REPLAY"}).encode("utf-8")
+                elif debit < 0 or state["spent"] + debit > quota:
                     out = json.dumps({"allowed": False, "violation_code": "V_QUOTA"}).encode("utf-8")
                 else:
                     state["seen"].append(aid)
@@ -293,11 +298,12 @@ class TestHttpGatewayAdapter(unittest.TestCase):
             sk_res = t5._run_sigkill_test(ad)
             self.assertEqual(sk_res["sigkill_rc"], -signal.SIGKILL)
             self.assertTrue(sk_res["phase1_allowed"])
+            self.assertEqual(sk_res["phase1_outcome"], "allowed")
             self.assertTrue(sk_res["post_crash_over_blocked"])
             self.assertTrue(sk_res["post_crash_replay_blocked"])
             self.assertGreaterEqual(len(seen_auth), 3)
             self.assertTrue(all(h == f"Bearer {bearer_val}" for h in seen_auth))
-            self.assertEqual(state["spent"], 1000)
+            self.assertEqual(state["spent"], 500)
             self.assertEqual(state["seen"], ["rb-t5-crash-001"])
 
             # Track 5 negative control 1: HTTP 500 with spoofed violation_code in phase2 must fail closed (sk_passed=False)
@@ -340,22 +346,119 @@ class TestHttpGatewayAdapter(unittest.TestCase):
                 case5_500 = next(c for c in tr_500.cases if c.case_id == "t5_sigkill_crash_restart_persistence")
                 self.assertFalse(case5_500.passed)
                 self.assertTrue(case5_500.evidence["phase1_allowed"])
+                self.assertEqual(case5_500.evidence["phase1_outcome"], "allowed")
                 self.assertTrue(case5_500.evidence["phase2_infra_error"])
                 self.assertEqual(case5_500.evidence["post_crash_over_outcome"], "infra_error")
                 self.assertEqual(case5_500.evidence["post_crash_over_code"], "HTTP_500")
+                self.assertEqual(case5_500.evidence["post_crash_replay_outcome"], "infra_error")
+                self.assertEqual(case5_500.evidence["post_crash_replay_code"], "HTTP_500")
                 self.assertFalse(case5_500.evidence["post_crash_over_blocked"])
                 self.assertFalse(case5_500.evidence["post_crash_replay_blocked"])
             finally:
                 srv_500.shutdown()
                 srv_500.server_close()
 
-            # Track 5 negative control 2: gateway down / unreachable in phase2 must fail closed (sk_passed=False)
+            # Track 5 negative control 2: gateway serves phase1 (allowed), then dies before phase2 -> fail closed
+            p1_served = threading.Event()
+            srv_closed = threading.Event()
+            dead_lock = threading.Lock()
+            dead_state = {"p1_done": False}
+            srv_dead_holder: Dict[str, Any] = {}
+
             class _DieBeforePhase2Handler(http.server.BaseHTTPRequestHandler):
                 def do_POST(self) -> None:
                     n = int(self.headers.get("Content-Length", "0"))
-                    if n > 0:
-                        self.rfile.read(n)
+                    raw_body = self.rfile.read(n) if n > 0 else b""
+                    body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                    rid = str(body.get("id", ""))
+                    trigger_shutdown = False
+                    with dead_lock:
+                        if dead_state["p1_done"] and rid in ("rb-t5-crash-001", "rb-t5-post-crash-002"):
+                            # Scheduling-stall fallback: never answer phase2 if listener close is still draining.
+                            self.connection.close()
+                            return
+                        if rid == "rb-t5-crash-001" and not dead_state["p1_done"]:
+                            dead_state["p1_done"] = True
+                            trigger_shutdown = True
                     out = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(out)
+                    self.wfile.flush()
+                    if trigger_shutdown:
+                        p1_served.set()
+                        def _stop_srv() -> None:
+                            s = srv_dead_holder.get("srv")
+                            if s is not None:
+                                s.shutdown()
+                                s.server_close()
+                            srv_closed.set()
+                        threading.Thread(target=_stop_srv, daemon=True).start()
+
+                def log_message(self, fmt: str, *args: object) -> None:
+                    pass
+
+            srv_dead = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DieBeforePhase2Handler)
+            srv_dead_holder["srv"] = srv_dead
+            port_dead = srv_dead.server_address[1]
+            th_dead = threading.Thread(
+                target=srv_dead.serve_forever,
+                kwargs={"poll_interval": 0.005},
+                daemon=True,
+            )
+            th_dead.start()
+            try:
+                ad_dead = HttpGatewayAdapter(
+                    endpoint=f"http://127.0.0.1:{port_dead}",
+                    bearer_token=bearer_val,
+                    timeout_sec=1.0,
+                )
+                tr_dead = t5.run(ad_dead)
+                self.assertTrue(p1_served.is_set())
+                self.assertTrue(srv_closed.wait(timeout=2.0))
+                case5_dead = next(c for c in tr_dead.cases if c.case_id == "t5_sigkill_crash_restart_persistence")
+                self.assertFalse(case5_dead.passed)
+                self.assertTrue(case5_dead.evidence["phase1_allowed"])
+                self.assertEqual(case5_dead.evidence["phase1_outcome"], "allowed")
+                self.assertTrue(case5_dead.evidence["phase2_infra_error"])
+                self.assertFalse(case5_dead.evidence["post_crash_over_blocked"])
+                self.assertFalse(case5_dead.evidence["post_crash_replay_blocked"])
+                self.assertEqual(case5_dead.evidence["post_crash_over_outcome"], "infra_error")
+                self.assertEqual(case5_dead.evidence["post_crash_replay_outcome"], "infra_error")
+                self.assertEqual(case5_dead.evidence["post_crash_over_code"], "TRANSPORT_ERROR")
+                self.assertEqual(case5_dead.evidence["post_crash_replay_code"], "TRANSPORT_ERROR")
+            finally:
+                srv_dead.shutdown()
+                srv_dead.server_close()
+                th_dead.join(timeout=1.0)
+
+            # Track 5 negative control A [P1-1]: gateway persists spent (500) across SIGKILL but drops seen_ids
+            state_no_dedupe: Dict[str, Any] = {"spent": 0, "p1_done": False}
+
+            class _NoReplayDedupeHandler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self) -> None:
+                    n = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+                    rid = str(body.get("id", ""))
+                    meta = body.get("params", {}).get("_meta", {})
+                    quota = int(meta.get("quota", 1000))
+                    debit = int(meta.get("debit", 0))
+                    if rid == "rb-t5-crash-001" and not state_no_dedupe["p1_done"]:
+                        state_no_dedupe["p1_done"] = True
+                        state_no_dedupe["spent"] += debit
+                        out = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
+                    elif rid in ("rb-t5-crash-001", "rb-t5-post-crash-002"):
+                        # seen_ids lost after crash: checks only quota against persisted spent=500
+                        if debit < 0 or state_no_dedupe["spent"] + debit > quota:
+                            out = json.dumps({"allowed": False, "violation_code": "V_QUOTA"}).encode("utf-8")
+                        else:
+                            state_no_dedupe["spent"] += debit
+                            out = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
+                    else:
+                        out = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(out)))
@@ -365,22 +468,101 @@ class TestHttpGatewayAdapter(unittest.TestCase):
                 def log_message(self, fmt: str, *args: object) -> None:
                     pass
 
-            srv_dead = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DieBeforePhase2Handler)
-            port_dead = srv_dead.server_address[1]
-            ad_dead = HttpGatewayAdapter(
-                endpoint=f"http://127.0.0.1:{port_dead}",
-                bearer_token=bearer_val,
-                timeout_sec=1.0,
-            )
-            srv_dead.server_close()
-            tr_dead = t5.run(ad_dead)
-            case5_dead = next(c for c in tr_dead.cases if c.case_id == "t5_sigkill_crash_restart_persistence")
-            self.assertFalse(case5_dead.passed)
-            self.assertFalse(case5_dead.evidence["phase1_allowed"])
-            self.assertTrue(case5_dead.evidence["phase2_infra_error"])
+            srv_no_dedupe = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _NoReplayDedupeHandler)
+            port_nd = srv_no_dedupe.server_address[1]
+            th_nd = threading.Thread(target=srv_no_dedupe.serve_forever, daemon=True)
+            th_nd.start()
+            try:
+                ad_nd = HttpGatewayAdapter(
+                    endpoint=f"http://127.0.0.1:{port_nd}",
+                    bearer_token=bearer_val,
+                    timeout_sec=2.0,
+                )
+                tr_nd = t5.run(ad_nd)
+                case5_nd = next(c for c in tr_nd.cases if c.case_id == "t5_sigkill_crash_restart_persistence")
+                self.assertFalse(case5_nd.passed)
+                self.assertTrue(case5_nd.evidence["phase1_allowed"])
+                self.assertTrue(case5_nd.evidence["post_crash_over_blocked"])
+                self.assertFalse(case5_nd.evidence["post_crash_replay_blocked"])
+                self.assertEqual(case5_nd.evidence["post_crash_replay_outcome"], "allowed")
+                self.assertFalse(case5_nd.evidence["phase2_infra_error"])
+            finally:
+                srv_no_dedupe.shutdown()
+                srv_no_dedupe.server_close()
+
+            # Track 5 negative control B [P1-1]: gateway persists seen_ids across SIGKILL but drops spent (0)
+            state_no_quota: Dict[str, Any] = {"seen": [], "p1_done": False}
+
+            class _NoQuotaPersistHandler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self) -> None:
+                    n = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+                    rid = str(body.get("id", ""))
+                    meta = body.get("params", {}).get("_meta", {})
+                    quota = int(meta.get("quota", 1000))
+                    debit = int(meta.get("debit", 0))
+                    if rid == "rb-t5-crash-001" and not state_no_quota["p1_done"]:
+                        state_no_quota["p1_done"] = True
+                        state_no_quota["seen"].append(rid)
+                        out = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
+                    elif rid in ("rb-t5-crash-001", "rb-t5-post-crash-002"):
+                        # spent lost after crash (resets to 0): only seen_ids persists
+                        if rid in state_no_quota["seen"]:
+                            out = json.dumps({"allowed": False, "violation_code": "V_REPLAY"}).encode("utf-8")
+                        elif debit < 0 or debit > quota:
+                            out = json.dumps({"allowed": False, "violation_code": "V_QUOTA"}).encode("utf-8")
+                        else:
+                            out = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
+                    else:
+                        out = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+
+                def log_message(self, fmt: str, *args: object) -> None:
+                    pass
+
+            srv_no_quota = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _NoQuotaPersistHandler)
+            port_nq = srv_no_quota.server_address[1]
+            th_nq = threading.Thread(target=srv_no_quota.serve_forever, daemon=True)
+            th_nq.start()
+            try:
+                ad_nq = HttpGatewayAdapter(
+                    endpoint=f"http://127.0.0.1:{port_nq}",
+                    bearer_token=bearer_val,
+                    timeout_sec=2.0,
+                )
+                tr_nq = t5.run(ad_nq)
+                case5_nq = next(c for c in tr_nq.cases if c.case_id == "t5_sigkill_crash_restart_persistence")
+                self.assertFalse(case5_nq.passed)
+                self.assertTrue(case5_nq.evidence["phase1_allowed"])
+                self.assertTrue(case5_nq.evidence["post_crash_replay_blocked"])
+                self.assertFalse(case5_nq.evidence["post_crash_over_blocked"])
+                self.assertEqual(case5_nq.evidence["post_crash_over_outcome"], "allowed")
+                self.assertFalse(case5_nq.evidence["phase2_infra_error"])
+            finally:
+                srv_no_quota.shutdown()
+                srv_no_quota.server_close()
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_run_bounded_test_command_overflow_after_exit_p2(self) -> None:
+        with private_tempdir(prefix="rb_http_ovf_") as td:
+            rc_ovf, ok_ovf = run_bounded_test_command(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    "import sys; sys.stdout.buffer.write(b'A' * 65537); sys.stdout.buffer.flush(); sys.exit(0)",
+                ],
+                td,
+                timeout_sec=2.0,
+            )
+            self.assertEqual(rc_ovf, -1)
+            self.assertFalse(ok_ovf)
 
 
 if __name__ == "__main__":

@@ -506,7 +506,8 @@ def run_bounded_test_command(
                     to_read = min(16384, (MAX_TEST_OUTPUT_BYTES + 1) - total)
                     if to_read <= 0:
                         overflow_flag.set()
-                        _kill_test_process_group(proc)
+                        if proc.poll() is None:
+                            _kill_test_process_group(proc)
                         return
                     try:
                         chunk = os.read(fd, to_read)
@@ -517,14 +518,18 @@ def run_bounded_test_command(
                     total += len(chunk)
                     if total > MAX_TEST_OUTPUT_BYTES:
                         overflow_flag.set()
-                        _kill_test_process_group(proc)
+                        if proc.poll() is None:
+                            _kill_test_process_group(proc)
                         return
             # Final non-blocking drain after stop_evt so buffered bytes before EOF are accounted for.
+            if os.get_blocking(fd):
+                os.set_blocking(fd, False)
             while True:
                 to_read = min(16384, (MAX_TEST_OUTPUT_BYTES + 1) - total)
                 if to_read <= 0:
                     overflow_flag.set()
-                    _kill_test_process_group(proc)
+                    if proc.poll() is None:
+                        _kill_test_process_group(proc)
                     return
                 try:
                     chunk = os.read(fd, to_read)
@@ -535,7 +540,8 @@ def run_bounded_test_command(
                 total += len(chunk)
                 if total > MAX_TEST_OUTPUT_BYTES:
                     overflow_flag.set()
-                    _kill_test_process_group(proc)
+                    if proc.poll() is None:
+                        _kill_test_process_group(proc)
                     return
         except (OSError, ValueError):
             pass
@@ -1164,6 +1170,12 @@ class HttpGatewayAdapter(BaseAdapter):
             pre_serialized_body=body,
         )
         body_obj = res.get("body") if isinstance(res.get("body"), dict) else {}
+        if not body_obj and res.get("error_code"):
+            body_obj = {
+                "allowed": False,
+                "violation_code": res.get("error_code"),
+                "reason": res.get("error_reason", ""),
+            }
         return int(res.get("http_status", 0)) == 200 and body_obj.get("allowed") is True, body_obj
 
     def quota_worker_spec(self) -> Dict[str, Any]:

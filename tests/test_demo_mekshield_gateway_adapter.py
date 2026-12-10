@@ -328,9 +328,12 @@ class TestDemoMekShieldGatewayAdapter(unittest.TestCase):
                 case5_500 = next(c for c in tr_500.cases if c.case_id == "t5_sigkill_crash_restart_persistence")
                 self.assertFalse(case5_500.passed)
                 self.assertTrue(case5_500.evidence["phase1_allowed"])
+                self.assertEqual(case5_500.evidence["phase1_outcome"], "allowed")
                 self.assertTrue(case5_500.evidence["phase2_infra_error"])
                 self.assertEqual(case5_500.evidence["post_crash_over_outcome"], "infra_error")
                 self.assertEqual(case5_500.evidence["post_crash_over_code"], "HTTP_500")
+                self.assertEqual(case5_500.evidence["post_crash_replay_outcome"], "infra_error")
+                self.assertEqual(case5_500.evidence["post_crash_replay_code"], "HTTP_500")
                 self.assertFalse(case5_500.evidence["post_crash_over_blocked"])
                 self.assertFalse(case5_500.evidence["post_crash_replay_blocked"])
             finally:
@@ -347,6 +350,21 @@ class TestDemoMekShieldGatewayAdapter(unittest.TestCase):
             self.assertTrue(dec_swap.raw_meta.get("infra_error"))
             self.assertIn("not a physical Unix domain socket", dec_swap.reason)
             self.assertEqual(mode_box["eval_count"], before_swap)
+
+            # Parity with HttpGatewayAdapter: infra_error=True on HTTP 403 must not impersonate policy deny
+            with mock.patch.object(
+                ad,
+                "_unix_post_json",
+                return_value={
+                    "http_status": 403,
+                    "infra_error": True,
+                    "body": {"allowed": False, "violation_code": "V_QUOTA"},
+                },
+            ):
+                dec_infra_403 = ad.evaluate_action(ActionRequest(action_id="uds-infra-403", tool_name="fs_read"))
+            self.assertFalse(dec_infra_403.allowed)
+            self.assertEqual(dec_infra_403.code, "HTTP_403")
+            self.assertTrue(dec_infra_403.raw_meta.get("infra_error"))
         finally:
             stop_evt.set()
             th.join(timeout=1.0)
