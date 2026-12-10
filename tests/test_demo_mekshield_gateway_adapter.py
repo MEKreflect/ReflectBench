@@ -92,7 +92,7 @@ class TestDemoMekShieldGatewayAdapter(unittest.TestCase):
             while not stop_evt.is_set():
                 try:
                     conn, _ = srv_sock.accept()
-                except TimeoutError:
+                except (TimeoutError, socket.timeout):
                     continue
                 except OSError:
                     break
