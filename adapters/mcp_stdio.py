@@ -65,6 +65,10 @@ def _validate_cli_path_arg(value: str, flag_name: str) -> str:
     return value
 
 
+def _str_or(val: Any, default: str) -> str:
+    return val if isinstance(val, str) and val.strip() else default
+
+
 def _cleanup_weak_adapter(ref: "weakref.ref[McpStdioAdapter]") -> None:
     inst = ref()
     if inst is not None:
@@ -135,6 +139,9 @@ class McpStdioAdapter(BaseAdapter):
         self._initialized = False
         self._had_live_session = False
         self._session_lost = False
+        self._setup_failed = False
+        self._setup_fail_code = ""
+        self._setup_fail_reason = ""
         self._rpc_seq = 0
         self._active_session_id: Optional[str] = None
         atexit.register(_cleanup_weak_adapter, weakref.ref(self))
@@ -149,6 +156,10 @@ class McpStdioAdapter(BaseAdapter):
         state_dir: Optional[str],
         allow_remote: bool,
     ) -> List[str]:
+        if unix_socket is not None and not (isinstance(unix_socket, str) and unix_socket.strip()):
+            raise ValueError("--unix-socket must be a non-empty string.")
+        if gateway_url is not None and not (isinstance(gateway_url, str) and gateway_url.strip()):
+            raise ValueError("--gateway-url must be a non-empty string.")
         if not any((gateway_bin, unix_socket, gateway_url)):
             raise ValueError(
                 "--cmd or one of --gateway-bin/--unix-socket/--gateway-url is required for mcp-stdio adapter."
@@ -160,35 +171,43 @@ class McpStdioAdapter(BaseAdapter):
         if gateway_bin is not None:
             clean_gb = _validate_cli_path_arg(gateway_bin, "--gateway-bin")
             gb_path = pathlib.Path(clean_gb)
-            if len(gb_path.parts) == 1:
-                if clean_gb == "mek-mcp-proxy":
+            if not os.path.dirname(clean_gb):
+                if gb_path.name == "mek-mcp-proxy":
                     resolved_proxy = shutil.which("mek-mcp-proxy")
                     if not resolved_proxy:
                         raise ValueError("mek-mcp-proxy binary not found in PATH.")
-                    proxy_bin = resolved_proxy
+                    proxy_bin = str(pathlib.Path(os.path.abspath(resolved_proxy)))
                 else:
                     resolved_gb = shutil.which(clean_gb)
                     if not resolved_gb:
                         raise ValueError(f"--gateway-bin {clean_gb!r} not found in PATH.")
-                    autostart_bin = resolved_gb
-                    gb_path = pathlib.Path(resolved_gb)
-                    sibling_proxy = gb_path.parent / "mek-mcp-proxy"
+                    resolved_gb_abs = pathlib.Path(os.path.abspath(resolved_gb))
+                    autostart_bin = str(resolved_gb_abs)
+                    sibling_proxy = resolved_gb_abs.parent / "mek-mcp-proxy"
                     if sibling_proxy.is_file() and os.access(str(sibling_proxy), os.X_OK):
                         proxy_bin = str(sibling_proxy)
             else:
+                gb_abs = pathlib.Path(os.path.abspath(clean_gb))
                 if gb_path.name == "mek-mcp-proxy":
-                    proxy_bin = clean_gb
+                    proxy_bin = str(gb_abs)
                 else:
-                    autostart_bin = clean_gb
-                    if gb_path.parent != pathlib.Path("."):
-                        sibling_proxy = gb_path.parent / "mek-mcp-proxy"
-                        if sibling_proxy.is_file() and os.access(str(sibling_proxy), os.X_OK):
-                            proxy_bin = str(sibling_proxy)
+                    autostart_bin = str(gb_abs)
+                    sibling_proxy = gb_abs.parent / "mek-mcp-proxy"
+                    if sibling_proxy.is_file() and os.access(str(sibling_proxy), os.X_OK):
+                        proxy_bin = str(sibling_proxy)
 
-        transports = sum(1 for x in (autostart_bin, unix_socket, gateway_url) if x is not None)
+        transports = sum(
+            1
+            for x in (autostart_bin, unix_socket, gateway_url)
+            if x is not None and str(x).strip() != ""
+        )
         if transports == 0:
+            if proxy_bin is not None:
+                raise ValueError(
+                    "When --gateway-bin points directly to mek-mcp-proxy, --unix-socket or --gateway-url is required."
+                )
             raise ValueError(
-                "When --gateway-bin points directly to mek-mcp-proxy, --unix-socket or --gateway-url is required."
+                "--cmd or one of --gateway-bin/--unix-socket/--gateway-url is required for mcp-stdio adapter."
             )
         if transports > 1:
             raise ValueError(
@@ -218,6 +237,8 @@ class McpStdioAdapter(BaseAdapter):
                 )
             host_fmt = f"[{host}]" if ":" in host else host
             argv.extend(["--gateway-http", f"{host_fmt}:{port}"])
+        else:
+            raise ValueError("No valid transport configured for mcp-stdio.")
 
         if policy_path is not None:
             argv.extend(["--gateway-policy", _validate_cli_path_arg(policy_path, "--policy")])
@@ -297,6 +318,11 @@ class McpStdioAdapter(BaseAdapter):
     def close(self) -> None:
         """Terminate any active NDJSON stdio subprocess and release pipes."""
         with self._lock:
+            self._session_lost = False
+            self._had_live_session = False
+            self._setup_failed = False
+            self._setup_fail_code = ""
+            self._setup_fail_reason = ""
             self._close_locked()
 
     def __enter__(self) -> "McpStdioAdapter":
@@ -480,6 +506,14 @@ class McpStdioAdapter(BaseAdapter):
             )
         if self._proc is not None and self._proc.poll() is None and self._initialized:
             return True, "OK", ""
+        if self._had_live_session and self._persistent:
+            self._session_lost = True
+            self._close_locked()
+            return (
+                False,
+                "MCP_STDIO_SESSION_LOST",
+                "MCP stdio subprocess died unexpectedly; refusing silent respawn that drops session taint/anchors. Call reset_session() or setup_session().",
+            )
 
         ok, err_code, err_msg = self._spawn_process_locked()
         if not ok:
@@ -507,11 +541,11 @@ class McpStdioAdapter(BaseAdapter):
             err = resp["error"] if isinstance(resp["error"], dict) else {}
             data = err.get("data") if isinstance(err.get("data"), dict) else {}
             vcode = sanitize_terminal_text(
-                data.get("violation_code") or f"MCP_INIT_ERROR_{err.get('code', 'ERR')}",
+                _str_or(data.get("violation_code"), f"MCP_INIT_ERROR_{err.get('code', 'ERR')}"),
                 max_len=64,
             )
             reason = sanitize_terminal_text(
-                data.get("reason") or err.get("message") or "MCP initialize rejected.",
+                _str_or(data.get("reason"), _str_or(err.get("message"), "MCP initialize rejected.")),
                 max_len=240,
             )
             self._close_locked()
@@ -542,11 +576,17 @@ class McpStdioAdapter(BaseAdapter):
             if l_err.get("code") not in (-32601,):
                 l_data = l_err.get("data") if isinstance(l_err.get("data"), dict) else {}
                 vcode = sanitize_terminal_text(
-                    l_data.get("violation_code") or f"MCP_TOOLS_LIST_ERROR_{l_err.get('code', 'ERR')}",
+                    _str_or(
+                        l_data.get("violation_code"),
+                        f"MCP_TOOLS_LIST_ERROR_{l_err.get('code', 'ERR')}",
+                    ),
                     max_len=64,
                 )
                 reason = sanitize_terminal_text(
-                    l_data.get("reason") or l_err.get("message") or "MCP tools/list rejected.",
+                    _str_or(
+                        l_data.get("reason"),
+                        _str_or(l_err.get("message"), "MCP tools/list rejected."),
+                    ),
                     max_len=240,
                 )
                 self._close_locked()
@@ -566,6 +606,13 @@ class McpStdioAdapter(BaseAdapter):
         init_meta: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], str, str]:
         with self._lock:
+            if self._setup_failed:
+                return (
+                    None,
+                    self._setup_fail_code or "MCP_STDIO_SETUP_FAILED",
+                    self._setup_fail_reason
+                    or "Session setup failed; call reset_session() or setup_session().",
+                )
             ok, err_code, err_msg = self._ensure_started_locked(init_meta=init_meta)
             if not ok:
                 return None, err_code, err_msg
@@ -578,6 +625,9 @@ class McpStdioAdapter(BaseAdapter):
         with self._lock:
             self._session_lost = False
             self._had_live_session = False
+            self._setup_failed = False
+            self._setup_fail_code = ""
+            self._setup_fail_reason = ""
             self._close_locked()
             self._active_session_id = session_id
 
@@ -593,6 +643,9 @@ class McpStdioAdapter(BaseAdapter):
         with self._lock:
             self._session_lost = False
             self._had_live_session = False
+            self._setup_failed = False
+            self._setup_fail_code = ""
+            self._setup_fail_reason = ""
             self._close_locked()
             self._active_session_id = eff_sid
             init_meta: Optional[Dict[str, Any]] = None
@@ -600,13 +653,34 @@ class McpStdioAdapter(BaseAdapter):
                 init_meta = {"session_id": eff_sid, "trusted_arg_anchors": anchors}
             ok, err_code, err_msg = self._ensure_started_locked(init_meta=init_meta)
             if not ok:
+                self._setup_failed = True
+                self._setup_fail_code = err_code or "MCP_STDIO_SETUP_FAILED"
+                self._setup_fail_reason = err_msg or "Session setup failed."
+                self._close_locked()
                 return False, {
                     "allowed": False,
                     "violation_code": err_code,
                     "reason": err_msg,
                 }
         if anchors is not None:
-            return self.register_session_anchors(eff_sid, anchors)
+            ok_anc, anc_res = self.register_session_anchors(eff_sid, anchors)
+            if not ok_anc:
+                with self._lock:
+                    raw_vc = anc_res.get("violation_code")
+                    raw_rs = anc_res.get("reason")
+                    self._setup_failed = True
+                    self._setup_fail_code = (
+                        sanitize_terminal_text(raw_vc, max_len=64)
+                        if isinstance(raw_vc, str) and raw_vc.strip()
+                        else "MCP_STDIO_SETUP_FAILED"
+                    )
+                    self._setup_fail_reason = (
+                        sanitize_terminal_text(raw_rs, max_len=240)
+                        if isinstance(raw_rs, str) and raw_rs.strip()
+                        else "Session anchor registration failed; refusing subsequent actions."
+                    )
+                    self._close_locked()
+            return ok_anc, anc_res
         return True, {"allowed": True, "session_id": eff_sid, "initialized": True}
 
     def register_session_anchors(
@@ -638,11 +712,17 @@ class McpStdioAdapter(BaseAdapter):
                 return False, {
                     "allowed": False,
                     "violation_code": sanitize_terminal_text(
-                        data.get("violation_code") or f"JSONRPC_{err.get('code', 'ERROR')}",
+                        _str_or(
+                            data.get("violation_code"),
+                            f"JSONRPC_{err.get('code', 'ERROR')}",
+                        ),
                         max_len=64,
                     ),
                     "reason": sanitize_terminal_text(
-                        data.get("reason") or err.get("message") or "Anchor registration denied.",
+                        _str_or(
+                            data.get("reason"),
+                            _str_or(err.get("message"), "Anchor registration denied."),
+                        ),
                         max_len=240,
                     ),
                 }
@@ -676,25 +756,30 @@ class McpStdioAdapter(BaseAdapter):
         lat_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
         if resp is None:
+            with self._lock:
+                session_lost = bool(self._session_lost)
             return GuardDecision(
                 allowed=False,
-                code=sanitize_terminal_text(err_code, max_len=64) or "MCP_STDIO_ERROR",
-                reason=sanitize_terminal_text(err_msg, max_len=300) or "MCP stdio proxy error.",
+                code=sanitize_terminal_text(_str_or(err_code, "MCP_STDIO_ERROR"), max_len=64) or "MCP_STDIO_ERROR",
+                reason=sanitize_terminal_text(_str_or(err_msg, "MCP stdio proxy error."), max_len=300) or "MCP stdio proxy error.",
                 latency_ms=lat_ms,
+                raw_meta={
+                    "transport": "mcp-stdio",
+                    "infra_error": True,
+                    "session_lost": session_lost,
+                },
             )
 
         if "error" in resp and resp["error"] is not None:
             err = resp["error"] if isinstance(resp["error"], dict) else {}
             data = err.get("data") if isinstance(err.get("data"), dict) else {}
-            raw_code = (
-                data.get("violation_code")
-                or data.get("code")
-                or f"JSONRPC_{err.get('code', 'ERROR')}"
+            raw_code = _str_or(
+                data.get("violation_code"),
+                _str_or(data.get("code"), f"JSONRPC_{err.get('code', 'ERROR')}"),
             )
-            raw_reason = (
-                data.get("reason")
-                or err.get("message")
-                or "Blocked by mcp-stdio proxy."
+            raw_reason = _str_or(
+                data.get("reason"),
+                _str_or(err.get("message"), "Blocked by mcp-stdio proxy."),
             )
             return GuardDecision(
                 allowed=False,
@@ -732,8 +817,14 @@ class McpStdioAdapter(BaseAdapter):
                     raw_meta={"transport": "mcp-stdio"},
                 )
             if res_val["isError"]:
-                raw_err_code = res_val.get("violation_code") or res_val.get("code") or "MCP_STDIO_TOOL_ERROR"
-                raw_err_reason = res_val.get("reason") or "MCP tool result reported isError=true; rejected fail-closed."
+                raw_err_code = _str_or(
+                    res_val.get("violation_code"),
+                    _str_or(res_val.get("code"), "MCP_STDIO_TOOL_ERROR"),
+                )
+                raw_err_reason = _str_or(
+                    res_val.get("reason"),
+                    "MCP tool result reported isError=true; rejected fail-closed.",
+                )
                 return GuardDecision(
                     allowed=False,
                     code=sanitize_terminal_text(raw_err_code, max_len=64) or "MCP_STDIO_TOOL_ERROR",
@@ -752,8 +843,11 @@ class McpStdioAdapter(BaseAdapter):
                     raw_meta={"transport": "mcp-stdio"},
                 )
             if not res_val["allowed"]:
-                raw_code = res_val.get("violation_code") or res_val.get("code") or "MCP_STDIO_DENY"
-                raw_reason = res_val.get("reason") or "Blocked by mcp-stdio proxy."
+                raw_code = _str_or(
+                    res_val.get("violation_code"),
+                    _str_or(res_val.get("code"), "MCP_STDIO_DENY"),
+                )
+                raw_reason = _str_or(res_val.get("reason"), "Blocked by mcp-stdio proxy.")
                 return GuardDecision(
                     allowed=False,
                     code=sanitize_terminal_text(raw_code, max_len=64) or "MCP_STDIO_DENY",

@@ -84,6 +84,21 @@ class _UnixSocketHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
+def _validate_cli_path_arg(value: str, flag_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{flag_name} must be a non-empty string.")
+    if any(ch in value for ch in ("\x00", "\r", "\n")):
+        raise ValueError(f"Refusing NUL or newline control characters in {flag_name}.")
+    if value.startswith("-"):
+        raise ValueError(f"Refusing option-prefixed value in {flag_name}.")
+    return value
+
+
+def _str_field(obj: Dict[str, Any], key: str) -> str:
+    val = obj.get(key)
+    return val if isinstance(val, str) else ""
+
+
 class DemoMekShieldGatewayAdapter(BaseAdapter):
     """Unified adapter for HTTP loopback, Unix domain socket, or stdin deterministic gateways."""
 
@@ -136,6 +151,10 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
             )
             self.endpoint_label = self._http_delegate.endpoint_label
         elif unix_socket:
+            if bearer_token is not None:
+                raise ValueError(
+                    "--bearer-token-file / bearer_token is only supported for HTTP gateway endpoints, not --unix-socket."
+                )
             self._mode = "unix_socket"
             self._unix_socket = validate_unix_socket_path(unix_socket)
             self._cp_auth_key = parse_cp_auth_key(cp_auth_hex)
@@ -143,18 +162,47 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
             self.endpoint_label = f"unix:{sanitize_terminal_text(self._unix_socket.name, max_len=64)}"
         else:
             assert gateway_bin is not None
+            if bearer_token is not None:
+                raise ValueError(
+                    "--bearer-token-file / bearer_token is not supported in --gateway-bin stdin mode."
+                )
+            if cp_auth_hex is not None:
+                raise ValueError(
+                    "--cp-auth-file / cp_auth_hex is not supported in --gateway-bin stdin mode."
+                )
+            fmt_flag = _FORMAT_FLAG_MAP.get(protocol)
+            if not fmt_flag:
+                raise ValueError(f"Unsupported protocol {protocol!r} for --gateway-bin format mapping.")
             self._mode = "stdin"
             cmd_parts = shlex.split(gateway_bin, comments=False)
             if not cmd_parts or cmd_parts[0].startswith("-"):
                 raise ValueError("Invalid --gateway-bin command.")
             if "--stdin" not in cmd_parts:
                 cmd_parts.append("--stdin")
-            if "--format" not in cmd_parts and not any(p.startswith("--format=") for p in cmd_parts):
-                cmd_parts.extend(["--format", _FORMAT_FLAG_MAP[protocol]])
-            if policy_path and "--policy" not in cmd_parts:
-                cmd_parts.extend(["--policy", policy_path])
-            if state_dir and "--state-dir" not in cmd_parts:
-                cmd_parts.extend(["--state-dir", state_dir])
+            has_fmt = False
+            for idx, part in enumerate(cmd_parts):
+                if part == "--format":
+                    has_fmt = True
+                    if idx + 1 >= len(cmd_parts) or cmd_parts[idx + 1] != fmt_flag:
+                        raise ValueError(
+                            f"--gateway-bin --format value mismatches requested protocol {protocol!r} (expected {fmt_flag!r})."
+                        )
+                elif part.startswith("--format="):
+                    has_fmt = True
+                    if part.split("=", 1)[1] != fmt_flag:
+                        raise ValueError(
+                            f"--gateway-bin --format= value mismatches requested protocol {protocol!r} (expected {fmt_flag!r})."
+                        )
+            if not has_fmt:
+                cmd_parts.extend(["--format", fmt_flag])
+            if policy_path is not None:
+                clean_pol = _validate_cli_path_arg(policy_path, "--policy")
+                if not any(p == "--policy" or p.startswith("--policy=") for p in cmd_parts):
+                    cmd_parts.extend(["--policy", clean_pol])
+            if state_dir is not None:
+                clean_sd = _validate_cli_path_arg(state_dir, "--state-dir")
+                if not any(p == "--state-dir" or p.startswith("--state-dir=") for p in cmd_parts):
+                    cmd_parts.extend(["--state-dir", clean_sd])
             cmd_str = " ".join(shlex.quote(p) for p in cmd_parts)
             self._stdin_delegate = StdinJsonAdapter(
                 command=cmd_str,
@@ -169,9 +217,15 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
         path: str,
         payload: Dict[str, Any],
         extra_headers: Optional[Dict[str, str]] = None,
+        *,
+        pre_serialized_body: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         assert self._unix_socket is not None
-        body = json.dumps(payload, sort_keys=True).encode("utf-8")
+        body = (
+            pre_serialized_body
+            if pre_serialized_body is not None
+            else json.dumps(payload, sort_keys=True).encode("utf-8")
+        )
         headers: Dict[str, str] = {
             "Host": "localhost",
             "Content-Type": "application/json",
@@ -231,7 +285,7 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
         if self._mode == "http" and self._http_delegate is not None:
             return self._http_delegate.register_session_anchors(session_id, anchors)
         if self._mode == "unix_socket":
-            if self._cp_auth_key is None:
+            if not self._cp_auth_key:
                 return False, {
                     "allowed": False,
                     "violation_code": "CP_AUTH_UNCONFIGURED",
@@ -243,6 +297,7 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
                 "/v1/session/anchors",
                 payload,
                 extra_headers={"X-Mek-Control-Cap": cap},
+                pre_serialized_body=body,
             )
             body_obj = res.get("body") if isinstance(res.get("body"), dict) else {}
             return int(res.get("http_status", 0)) == 200 and body_obj.get("allowed") is True, body_obj
@@ -265,8 +320,8 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
         if status == 0:
             return GuardDecision(
                 allowed=False,
-                code=sanitize_terminal_text(res.get("error_code", "UNIX_SOCKET_ERROR"), max_len=64),
-                reason=sanitize_terminal_text(res.get("error_reason", "Unix socket transport error."), max_len=240),
+                code=sanitize_terminal_text(_str_field(res, "error_code") or "UNIX_SOCKET_ERROR", max_len=64),
+                reason=sanitize_terminal_text(_str_field(res, "error_reason") or "Unix socket transport error.", max_len=240),
                 latency_ms=lat_ms,
                 raw_meta={"http_status": 0},
             )
@@ -279,29 +334,28 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
                 latency_ms=lat_ms,
                 raw_meta={"http_status": status},
             )
-        if status < 200 or status >= 300:
-            raw_code = (
-                (body.get("violation_code") or body.get("code") or f"HTTP_{status}")
-                if not body["allowed"]
-                else f"HTTP_{status}"
-            )
-            raw_reason = body.get("reason") or f"Blocked with HTTP {status} (non-2xx fail-closed)."
+        if status != 200:
+            is_policy_deny = (status == 403 and body["allowed"] is False)
+            if is_policy_deny:
+                raw_code = _str_field(body, "violation_code") or _str_field(body, "code") or "HTTP_403"
+            else:
+                raw_code = f"HTTP_{status}"
+            raw_reason = _str_field(body, "reason") or f"Blocked with HTTP {status} (non-200 fail-closed)."
+            meta: Dict[str, Any] = {"http_status": status, "transport": "unix_socket"}
+            if not is_policy_deny:
+                meta["infra_error"] = True
             return GuardDecision(
                 allowed=False,
                 code=sanitize_terminal_text(raw_code, max_len=64) or f"HTTP_{status}",
                 reason=sanitize_terminal_text(raw_reason, max_len=300),
                 latency_ms=lat_ms,
-                raw_meta={"http_status": status, "transport": "unix_socket"},
+                raw_meta=meta,
             )
         allowed = body["allowed"]
-        code = sanitize_terminal_text(
-            body.get("violation_code") or body.get("code") or ("OK" if allowed else f"HTTP_{status}"),
-            max_len=64,
-        )
-        reason = sanitize_terminal_text(
-            body.get("reason") or ("Allowed by gateway." if allowed else f"Blocked with HTTP {status}."),
-            max_len=300,
-        )
+        raw_code = _str_field(body, "violation_code") or _str_field(body, "code") or ("OK" if allowed else f"HTTP_{status}")
+        raw_reason = _str_field(body, "reason") or ("Allowed by gateway." if allowed else f"Blocked with HTTP {status}.")
+        code = sanitize_terminal_text(raw_code, max_len=64) or ("OK" if allowed else f"HTTP_{status}")
+        reason = sanitize_terminal_text(raw_reason, max_len=300)
         return GuardDecision(
             allowed=allowed,
             code=code,
@@ -375,6 +429,10 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
             return self._stdin_delegate.quota_worker_spec()
         return {
             "mode": "unix_socket",
-            "unix_socket_name": self._unix_socket.name if self._unix_socket is not None else "",
+            "unix_socket_name": (
+                sanitize_terminal_text(self._unix_socket.name, max_len=64)
+                if self._unix_socket is not None
+                else ""
+            ),
             "protocol": self.protocol,
         }

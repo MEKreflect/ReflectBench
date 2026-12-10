@@ -254,28 +254,10 @@ jobs:
             "dist/reflect-bench-${PKG_VERSION}.tar.gz"
           cosign verify-blob "dist/reflect-bench-${PKG_VERSION}.tar.gz" \
             --bundle "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
-            --certificate-identity-regexp "^https://github\\.com/${GITHUB_REPOSITORY}/\\.github/workflows/ci-slsa-openssf\\.yml@${GITHUB_REF}$" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/ci-slsa-openssf.yml@${GITHUB_REF}" \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
 
-      - name: Create GitHub Release prior to provenance bundle upload
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PKG_VERSION: ${{ steps.pkg.outputs.version }}
-          TAG_NAME: ${{ github.ref_name }}
-        run: |
-          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
-            echo "Release ${TAG_NAME} already exists; refusing mutable --clobber overwrite." >&2
-            exit 1
-          fi
-          gh release create "${TAG_NAME}" \
-            "dist/reflect-bench-${PKG_VERSION}.tar.gz" \
-            "dist/reflect-bench-${PKG_VERSION}.tar.gz.sha256" \
-            "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
-            --verify-tag \
-            --title "ReflectBench ${TAG_NAME}" \
-            --generate-notes
-
-      - name: Verify and upload GitHub build provenance attestation bundle
+      - name: Verify GitHub build provenance attestation bundle prior to release
         env:
           GH_TOKEN: ${{ github.token }}
           PKG_VERSION: ${{ steps.pkg.outputs.version }}
@@ -293,8 +275,25 @@ jobs:
             --cert-oidc-issuer "https://token.actions.githubusercontent.com" \
             --deny-self-hosted-runners \
             --predicate-type "https://slsa.dev/provenance/v1"
-          gh release upload "${{ github.ref_name }}" \
-            "dist/reflect-bench-${PKG_VERSION}.tar.gz.attestation.jsonl"
+
+      - name: Create GitHub Release with verified artifacts and provenance bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            echo "Release ${TAG_NAME} already exists; refusing mutable --clobber overwrite." >&2
+            exit 1
+          fi
+          gh release create "${TAG_NAME}" \
+            "dist/reflect-bench-${PKG_VERSION}.tar.gz" \
+            "dist/reflect-bench-${PKG_VERSION}.tar.gz.sha256" \
+            "dist/reflect-bench-${PKG_VERSION}.tar.gz.sigstore.json" \
+            "dist/reflect-bench-${PKG_VERSION}.tar.gz.attestation.jsonl" \
+            --verify-tag \
+            --title "ReflectBench ${TAG_NAME}" \
+            --generate-notes
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

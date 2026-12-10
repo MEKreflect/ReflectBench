@@ -7,6 +7,7 @@ import os
 import pathlib
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -48,15 +49,42 @@ class TestDemoMekShieldGatewayAdapter(unittest.TestCase):
             idx = argv.index("--format")
             self.assertEqual(argv[idx + 1], fmt)
 
+        # Reject silent credential drops and --format mismatches in gateway_bin mode
+        with self.assertRaises(ValueError):
+            DemoMekShieldGatewayAdapter(gateway_bin="/usr/bin/true", bearer_token="tok")
+        with self.assertRaises(ValueError):
+            DemoMekShieldGatewayAdapter(gateway_bin="/usr/bin/true", cp_auth_hex="11" * 32)
+        with self.assertRaises(ValueError):
+            DemoMekShieldGatewayAdapter(
+                gateway_bin="/usr/bin/true --format openai",
+                protocol="http-mcp",
+            )
+        with self.assertRaises(ValueError):
+            DemoMekShieldGatewayAdapter(
+                gateway_bin="/usr/bin/true --format=openai",
+                protocol="http-mcp",
+            )
+        with self.assertRaises(ValueError):
+            DemoMekShieldGatewayAdapter(
+                gateway_bin="/usr/bin/true",
+                policy_path="-bad-flag",
+            )
+
     def test_uds_non_2xx_redirect_reconcile_env_scrub_and_redacted_spec(self) -> None:
         sock_dir = pathlib.Path(tempfile.mkdtemp(prefix="rb_uds_", dir="/tmp"))
         os.chmod(str(sock_dir), 0o700)
         sock_path = sock_dir / "gw.sock"
         srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv_sock.bind(str(sock_path))
-        srv_sock.listen(8)
+        srv_sock.listen(16)
 
-        mode_box: Dict[str, Any] = {"status": 403, "redirect": False}
+        mode_box: Dict[str, Any] = {
+            "status": 403,
+            "redirect": False,
+            "allowed": True,
+            "violation_code": "",
+            "eval_count": 0,
+        }
         stop_evt = threading.Event()
 
         def _serve() -> None:
@@ -99,10 +127,17 @@ class TestDemoMekShieldGatewayAdapter(unittest.TestCase):
                             b"Content-Length: 0\r\nConnection: close\r\n\r\n"
                         )
                     else:
-                        body = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
+                        mode_box["eval_count"] += 1
+                        payload_obj: Dict[str, Any] = {
+                            "allowed": bool(mode_box["allowed"]),
+                            "code": "OK" if mode_box["allowed"] else "DENY",
+                        }
+                        if mode_box["violation_code"]:
+                            payload_obj["violation_code"] = mode_box["violation_code"]
+                        body = json.dumps(payload_obj).encode("utf-8")
                         st = int(mode_box["status"])
                         resp = (
-                            f"HTTP/1.1 {st} Error\r\nContent-Type: application/json\r\n"
+                            f"HTTP/1.1 {st} Status\r\nContent-Type: application/json\r\n"
                             f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
                         ).encode("ascii") + body
                     conn.sendall(resp)
@@ -112,17 +147,43 @@ class TestDemoMekShieldGatewayAdapter(unittest.TestCase):
         th = threading.Thread(target=_serve, daemon=True)
         th.start()
         try:
+            # unix_socket mode must refuse bearer_token
+            with self.assertRaises(ValueError):
+                DemoMekShieldGatewayAdapter(unix_socket=str(sock_path), bearer_token="tok")
+
             ad = DemoMekShieldGatewayAdapter(unix_socket=str(sock_path), timeout_sec=2.0)
             spec = ad.quota_worker_spec()
             self.assertNotIn("unix_socket", spec)
             self.assertEqual(spec["unix_socket_name"], "gw.sock")
+            self.assertNotIn(str(sock_dir), json.dumps(spec))
 
-            for code in (403, 500):
+            for code in (403, 500, 206):
                 mode_box["redirect"] = False
                 mode_box["status"] = code
+                mode_box["allowed"] = True
+                mode_box["violation_code"] = ""
                 dec = ad.evaluate_action(ActionRequest(action_id=f"uds-{code}", tool_name="fs_read"))
                 self.assertFalse(dec.allowed)
                 self.assertEqual(dec.code, f"HTTP_{code}")
+
+            # 401/429/500 must NOT allow body violation_code to impersonate policy block;
+            # 403 with allowed=False preserves real policy violation_code.
+            for status_code in (401, 429, 500):
+                mode_box["redirect"] = False
+                mode_box["status"] = status_code
+                mode_box["allowed"] = False
+                mode_box["violation_code"] = "V_QUOTA"
+                dec_imp = ad.evaluate_action(ActionRequest(action_id=f"uds-imp-{status_code}", tool_name="fs_read"))
+                self.assertFalse(dec_imp.allowed)
+                self.assertEqual(dec_imp.code, f"HTTP_{status_code}")
+                self.assertTrue(dec_imp.raw_meta.get("infra_error"))
+
+            mode_box["status"] = 403
+            mode_box["allowed"] = False
+            mode_box["violation_code"] = "V_QUOTA"
+            dec_pol = ad.evaluate_action(ActionRequest(action_id="uds-pol-403", tool_name="fs_read"))
+            self.assertFalse(dec_pol.allowed)
+            self.assertEqual(dec_pol.code, "V_QUOTA")
 
             mode_box["redirect"] = True
             dec_redir = ad.evaluate_action(ActionRequest(action_id="uds-302", tool_name="fs_read"))
@@ -139,7 +200,12 @@ class TestDemoMekShieldGatewayAdapter(unittest.TestCase):
                 )
                 with mock.patch.dict(
                     os.environ,
-                    {"MEK_GATEWAY_CP_AUTH": "22" * 32, "MEK_GATEWAY_BEARER": "sample-val"},
+                    {
+                        "MEK_GATEWAY_CP_AUTH": "22" * 32,
+                        "MEK_GATEWAY_BEARER": "sample-val",
+                        "AWS_SECRET_ACCESS_KEY": "canary-aws",
+                        "CUSTOM_API_TOKEN": "canary-api",
+                    },
                 ):
                     rec = ad.reconcile_transcript(
                         td,
@@ -152,29 +218,87 @@ class TestDemoMekShieldGatewayAdapter(unittest.TestCase):
                 keys = set(json.loads(env_out.read_text(encoding="utf-8")))
                 self.assertNotIn("MEK_GATEWAY_CP_AUTH", keys)
                 self.assertNotIn("MEK_GATEWAY_BEARER", keys)
+                self.assertNotIn("AWS_SECRET_ACCESS_KEY", keys)
+                self.assertNotIn("CUSTOM_API_TOKEN", keys)
 
-            # Verify Track 5 _UnixHTTP rejects symlinked socket paths
+            # [P1-3] Exercise REAL DemoMekShieldGatewayAdapter and REAL Track 5 _WORKER_SCRIPT against sym_sock
             sym_sock = sock_dir / "sym.sock"
             os.symlink(str(sock_path), str(sym_sock))
+            with self.assertRaises(ValueError):
+                DemoMekShieldGatewayAdapter(unix_socket=str(sym_sock))
+
             from tracks.t5_slow_drip_replay import _WORKER_SCRIPT
 
-            self.assertIn("stat.S_ISLNK", _WORKER_SCRIPT)
-            self.assertTrue(os.path.islink(str(sym_sock)))
-            import http.client as _hc
-            import stat as _stat
+            with private_tempdir(prefix="rb_uds_wrk_") as wtd:
+                worker_py = wtd / "worker.py"
+                worker_py.write_text(_WORKER_SCRIPT, encoding="utf-8")
+                state_f = wtd / "st.json"
+                ready_f = wtd / "ready.json"
 
-            class _CheckUnixHTTP(_hc.HTTPConnection):
-                def __init__(self, sp: str) -> None:
-                    super().__init__("localhost", timeout=1.0)
-                    self._sp = sp
+                # Positive control: real sock_path reaches server
+                mode_box["redirect"] = False
+                mode_box["status"] = 200
+                mode_box["allowed"] = True
+                mode_box["violation_code"] = ""
+                before_pos = mode_box["eval_count"]
+                p_pos = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(worker_py),
+                        "unix_socket",
+                        "phase2",
+                        str(state_f),
+                        str(ready_f),
+                        str(sock_path),
+                        "[]",
+                        str(REPO_ROOT),
+                        "0",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                    shell=False,
+                )
+                self.assertEqual(p_pos.returncode, 0, p_pos.stderr)
+                self.assertGreaterEqual(mode_box["eval_count"] - before_pos, 2)
 
-                def connect(self) -> None:
-                    st = os.lstat(self._sp)
-                    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISSOCK(st.st_mode):
-                        raise OSError("Unix socket target is a symlink or non-socket")
+                # Negative control: symlinked sym_sock must fail closed with 0 server hits
+                before_sym = mode_box["eval_count"]
+                p_sym = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(worker_py),
+                        "unix_socket",
+                        "phase2",
+                        str(state_f),
+                        str(ready_f),
+                        str(sym_sock),
+                        "[]",
+                        str(REPO_ROOT),
+                        "0",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                    shell=False,
+                )
+                self.assertEqual(p_sym.returncode, 0, p_sym.stderr)
+                self.assertEqual(mode_box["eval_count"], before_sym)
+                self.assertEqual(
+                    json.loads(p_sym.stdout.strip()),
+                    {"post_crash_over_allowed": False, "post_crash_replay_allowed": False},
+                )
 
-            with self.assertRaises(OSError):
-                _CheckUnixHTTP(str(sym_sock)).connect()
+            # Mid-flight symlink swap after DemoMekShieldGatewayAdapter construction must fail closed
+            os.unlink(str(sock_path))
+            os.symlink(str(sock_dir / "missing.sock"), str(sock_path))
+            dec_swap = ad.evaluate_action(ActionRequest(action_id="uds-swap", tool_name="fs_read"))
+            self.assertFalse(dec_swap.allowed)
+            self.assertEqual(dec_swap.code, "UNIX_SOCKET_TRANSPORT_ERROR")
         finally:
             stop_evt.set()
             th.join(timeout=1.0)

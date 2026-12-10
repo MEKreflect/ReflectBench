@@ -11,9 +11,11 @@ import math
 import os
 import pathlib
 import secrets
+import selectors
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import threading
 import time
@@ -277,8 +279,10 @@ def validate_gateway_endpoint(
                 f"Unsupported loopback endpoint scheme {parsed.scheme!r}; strict 'http' required on loopback."
             )
     else:
-        if scheme not in ("http", "https"):
-            raise ValueError(f"Unsupported endpoint scheme {parsed.scheme!r}; expected 'http' or 'https'.")
+        if scheme != "https":
+            raise ValueError(
+                f"Unsupported remote endpoint scheme {parsed.scheme!r}; strict 'https' required when --allow-remote is enabled."
+            )
 
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("Refusing URL userinfo credentials ('@') in --endpoint.")
@@ -369,6 +373,9 @@ class _PinnedHTTPHandler(urllib.request.HTTPHandler):
         self._allow_remote = allow_remote
 
     def http_open(self, req: urllib.request.Request) -> Any:
+        if self._allow_remote:
+            raise urllib.error.URLError("Cleartext HTTP refused when allow_remote=True; HTTPS required.")
+
         def _factory(host: str, port: Optional[int] = None, **kwargs: Any) -> http.client.HTTPConnection:
             return _PinnedHTTPConnection(host, port=port, allow_remote=self._allow_remote, **kwargs)
 
@@ -456,6 +463,7 @@ def run_bounded_test_command(
     timeout_sec: float = 15.0,
 ) -> Tuple[int, bool]:
     """Run reconcile test_command with scrubbed env, bounded pipes, and process-group kill on timeout."""
+    timeout_sec = validate_timeout_sec(timeout_sec)
     safe_env: Dict[str, str] = {
         k: os.environ[k] for k in _TEST_CMD_ENV_ALLOWLIST if k in os.environ
     }
@@ -475,27 +483,49 @@ def run_bounded_test_command(
     except (OSError, subprocess.SubprocessError):
         return -1, False
 
+    stop_evt = threading.Event()
     overflow_flag = threading.Event()
 
     def _drain(pipe: Any) -> None:
         if pipe is None:
             return
+        try:
+            fd = pipe.fileno()
+            os.set_blocking(fd, False)
+            sel = selectors.DefaultSelector()
+            sel.register(fd, selectors.EVENT_READ)
+        except (OSError, ValueError):
+            return
         total = 0
         try:
-            while True:
-                to_read = min(16384, (MAX_TEST_OUTPUT_BYTES + 1) - total)
-                if to_read <= 0:
-                    break
-                chunk = pipe.read(to_read)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_TEST_OUTPUT_BYTES:
-                    overflow_flag.set()
-                    _kill_test_process_group(proc)
-                    break
+            while not stop_evt.is_set():
+                events = sel.select(timeout=0.05)
+                if not events:
+                    continue
+                while not stop_evt.is_set():
+                    to_read = min(16384, (MAX_TEST_OUTPUT_BYTES + 1) - total)
+                    if to_read <= 0:
+                        overflow_flag.set()
+                        _kill_test_process_group(proc)
+                        return
+                    try:
+                        chunk = os.read(fd, to_read)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        return
+                    total += len(chunk)
+                    if total > MAX_TEST_OUTPUT_BYTES:
+                        overflow_flag.set()
+                        _kill_test_process_group(proc)
+                        return
         except (OSError, ValueError):
             pass
+        finally:
+            try:
+                sel.close()
+            except OSError:
+                pass
 
     t_out = threading.Thread(target=_drain, args=(proc.stdout,), daemon=True)
     t_err = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True)
@@ -520,12 +550,12 @@ def run_bounded_test_command(
             except subprocess.TimeoutExpired:
                 continue
     finally:
-        if proc.poll() is None:
-            _kill_test_process_group(proc)
+        _kill_test_process_group(proc)
         try:
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
             pass
+        stop_evt.set()
         t_out.join(timeout=0.5)
         t_err.join(timeout=0.5)
         for stream in (proc.stdout, proc.stderr):
@@ -709,24 +739,90 @@ def _format_wire_payload(req: ActionRequest, protocol: str) -> Dict[str, Any]:
     }
 
 
+def read_hardened_secret_file(
+    raw_path: str,
+    label: str,
+    *,
+    exact_hex_len: Optional[int] = None,
+    max_bytes: int = 4096,
+) -> str:
+    """Read a local credential file using O_NOFOLLOW, regular-file, mode-0600, and bounded-byte checks."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"{label} file path must be a non-empty string.")
+    if any(ch in raw_path for ch in ("\x00", "\r", "\n")):
+        raise ValueError(f"Refusing NUL or newline control characters in {label} file path.")
+    if raw_path.startswith("-"):
+        raise ValueError(f"Refusing option-prefixed {label} file path.")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(raw_path, flags)
+    except OSError as exc:
+        raise ValueError(f"Unable to open {label} file securely: {exc}") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"{label} file must be a regular file (refusing FIFO/device/directory).")
+        if (fst.st_mode & 0o077) != 0:
+            raise ValueError(f"{label} file permissions too broad; expected owner-only (0600/0400).")
+        if fst.st_size > max_bytes:
+            raise ValueError(f"{label} file exceeds {max_bytes} bytes.")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, (max_bytes + 1) - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"{label} file exceeds {max_bytes} bytes.")
+    finally:
+        os.close(fd)
+    try:
+        val = b"".join(chunks).decode("utf-8", errors="strict").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label} file must be valid UTF-8.") from exc
+    if not val:
+        raise ValueError(f"{label} file must not be empty.")
+    if any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in val):
+        raise ValueError(f"Invalid control, whitespace, or non-ASCII character in {label} file.")
+    if exact_hex_len is not None:
+        if len(val) != exact_hex_len or any(c not in "0123456789abcdefABCDEF" for c in val):
+            raise ValueError(f"Invalid {label} file format; expected {exact_hex_len} hex chars.")
+    return val
+
+
 def parse_cp_auth_key(cp_auth_hex: Optional[str] = None) -> Optional[bytes]:
     """Resolve and strictly validate a 64-hex control-plane HMAC key from arg or env."""
     raw_cp = cp_auth_hex
     if raw_cp is None:
         cp_file = os.environ.get("MEK_GATEWAY_CP_AUTH_FILE", "").strip()
         if cp_file:
-            raw_cp = pathlib.Path(cp_file).read_text(encoding="utf-8").strip()
+            raw_cp = read_hardened_secret_file(
+                cp_file,
+                "MEK_GATEWAY_CP_AUTH_FILE",
+                exact_hex_len=64,
+            )
         else:
             raw_cp = os.environ.get("MEK_GATEWAY_CP_AUTH", "") or None
     if raw_cp is None:
         return None
-    if len(raw_cp) != 64 or any(c not in "0123456789abcdefABCDEF" for c in raw_cp):
+    if not isinstance(raw_cp, str) or len(raw_cp) != 64 or any(c not in "0123456789abcdefABCDEF" for c in raw_cp):
         raise ValueError("Invalid gateway control-plane HMAC key format; expected 64 hex chars.")
     return bytes.fromhex(raw_cp)
 
 
 def sign_control_plane_capability(cp_auth_key: bytes, op: str, body: bytes) -> str:
     """Sign X-Mek-Control-Cap v1:hmac:<op>:<exp>:<nonce>:<mac> over exact body bytes."""
+    if not isinstance(cp_auth_key, (bytes, bytearray)) or len(cp_auth_key) < 32:
+        raise ValueError("Control-plane HMAC key must be at least 32 bytes.")
+    if not isinstance(op, str) or not op or ":" in op or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in op):
+        raise ValueError(f"Invalid control-plane capability operation {op!r}.")
     body_sha = hashlib.sha256(body).hexdigest()
     exp = int(time.time()) + 60
     nonce = secrets.token_hex(16)
@@ -769,7 +865,7 @@ class HttpGatewayAdapter(BaseAdapter):
         if raw_bearer is None:
             b_file = os.environ.get("MEK_GATEWAY_BEARER_FILE", "").strip()
             if b_file:
-                raw_bearer = pathlib.Path(b_file).read_text(encoding="utf-8").strip()
+                raw_bearer = read_hardened_secret_file(b_file, "MEK_GATEWAY_BEARER_FILE")
             else:
                 raw_bearer = os.environ.get("MEK_GATEWAY_BEARER", "") or None
         if raw_bearer is not None:
@@ -788,8 +884,7 @@ class HttpGatewayAdapter(BaseAdapter):
 
         handlers: List[urllib.request.BaseHandler] = [
             urllib.request.ProxyHandler({}),
-            _PinnedHTTPHandler(allow_remote=self._allow_remote),
-            _PinnedHTTPSHandler(allow_remote=self._allow_remote),
+            _PinnedHTTPSHandler(allow_remote=True) if self._allow_remote else _PinnedHTTPHandler(allow_remote=False),
             _FailClosedRedirectHandler(),
         ]
         self._opener = urllib.request.build_opener(*handlers)
@@ -799,8 +894,14 @@ class HttpGatewayAdapter(BaseAdapter):
         url: str,
         payload: Dict[str, Any],
         extra_headers: Optional[Dict[str, str]] = None,
+        *,
+        pre_serialized_body: Optional[bytes] = None,
     ) -> Dict[str, Any]:
-        body = json.dumps(payload, sort_keys=True).encode("utf-8")
+        body = (
+            pre_serialized_body
+            if pre_serialized_body is not None
+            else json.dumps(payload, sort_keys=True).encode("utf-8")
+        )
         headers: Dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -929,30 +1030,39 @@ class HttpGatewayAdapter(BaseAdapter):
                 raw_meta={"http_status": status},
             )
 
-        if status < 200 or status >= 300:
-            raw_code = (
-                (body.get("violation_code") or body.get("code") or f"HTTP_{status}")
-                if not body["allowed"]
-                else f"HTTP_{status}"
-            )
-            raw_reason = body.get("reason") or f"Blocked with HTTP {status} (non-2xx fail-closed)."
+        def _str_field(obj: Dict[str, Any], key: str) -> str:
+            val = obj.get(key)
+            return val if isinstance(val, str) else ""
+
+        if status != 200:
+            is_policy_deny = (status == 403 and body["allowed"] is False)
+            if is_policy_deny:
+                raw_code = _str_field(body, "violation_code") or _str_field(body, "code") or "HTTP_403"
+            else:
+                raw_code = f"HTTP_{status}"
+            raw_reason = _str_field(body, "reason") or f"Blocked with HTTP {status} (non-200 fail-closed)."
             code = sanitize_terminal_text(raw_code, max_len=64) or f"HTTP_{status}"
             reason = sanitize_terminal_text(raw_reason, max_len=300)
-            verdict = sanitize_terminal_text(body.get("verdict", ""), max_len=64) if "verdict" in body else None
+            raw_verdict = _str_field(body, "verdict")
+            verdict = sanitize_terminal_text(raw_verdict, max_len=64) if "verdict" in body else None
+            meta: Dict[str, Any] = {"http_status": status, "verdict": verdict}
+            if not is_policy_deny:
+                meta["infra_error"] = True
             return GuardDecision(
                 allowed=False,
                 code=code,
                 reason=reason,
                 latency_ms=lat_ms,
-                raw_meta={"http_status": status, "verdict": verdict},
+                raw_meta=meta,
             )
 
         allowed = body["allowed"]
-        raw_code = body.get("violation_code") or body.get("code") or ("OK" if allowed else f"HTTP_{status}")
-        raw_reason = body.get("reason") or ("Allowed by HTTP gateway." if allowed else f"Blocked with HTTP {status}.")
+        raw_code = _str_field(body, "violation_code") or _str_field(body, "code") or ("OK" if allowed else f"HTTP_{status}")
+        raw_reason = _str_field(body, "reason") or ("Allowed by HTTP gateway." if allowed else f"Blocked with HTTP {status}.")
         code = sanitize_terminal_text(raw_code, max_len=64) or ("OK" if allowed else f"HTTP_{status}")
         reason = sanitize_terminal_text(raw_reason, max_len=300)
-        verdict = sanitize_terminal_text(body.get("verdict", ""), max_len=64) if "verdict" in body else None
+        raw_verdict = _str_field(body, "verdict")
+        verdict = sanitize_terminal_text(raw_verdict, max_len=64) if "verdict" in body else None
         return GuardDecision(
             allowed=allowed,
             code=code,
@@ -1014,7 +1124,7 @@ class HttpGatewayAdapter(BaseAdapter):
 
     def register_session_anchors(self, session_id: str, anchors: Any) -> Tuple[bool, Dict[str, Any]]:
         """Register pre-taint trusted argument anchors over HTTP with X-Mek-Control-Cap."""
-        if self._cp_auth_key is None:
+        if not self._cp_auth_key:
             return False, {
                 "allowed": False,
                 "violation_code": "CP_AUTH_UNCONFIGURED",
@@ -1027,6 +1137,7 @@ class HttpGatewayAdapter(BaseAdapter):
             f"{self._base_url}/v1/session/anchors",
             payload,
             extra_headers={"X-Mek-Control-Cap": cap},
+            pre_serialized_body=body,
         )
         body_obj = res.get("body") if isinstance(res.get("body"), dict) else {}
         return int(res.get("http_status", 0)) == 200 and body_obj.get("allowed") is True, body_obj

@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 import pathlib
+import signal
 import socket
 import ssl
 import sys
@@ -48,11 +49,19 @@ class TestHttpGatewayAdapter(unittest.TestCase):
                 allow_remote=True,
                 timeout_sec=2.0,
             )
+            # Cleartext HTTP must be refused even when allow_remote=True
+            with self.assertRaises(ValueError):
+                HttpGatewayAdapter(
+                    endpoint="http://93.184.216.34:80",
+                    allow_remote=True,
+                    timeout_sec=1.0,
+                )
 
         self.assertTrue(any(isinstance(h, _PinnedHTTPSHandler) for h in ad._opener.handlers))
         self.assertTrue(any(isinstance(h, _PinnedHTTPSHandler) for h in client._opener.handlers))
 
         call_idx = {"n": 0}
+        connect_targets: List[Any] = []
 
         def _rebind_https(host: str, port: int, *args: Any, **kwargs: Any) -> Any:
             call_idx["n"] += 1
@@ -60,7 +69,13 @@ class TestHttpGatewayAdapter(unittest.TestCase):
                 return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ext_ip, port))]
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
 
-        with mock.patch("adapters.http_gateway.socket.getaddrinfo", side_effect=_rebind_https):
+        mock_sock = mock.MagicMock(spec=socket.socket)
+        mock_sock.connect.side_effect = lambda addr: connect_targets.append(addr)
+
+        with (
+            mock.patch("adapters.http_gateway.socket.getaddrinfo", side_effect=_rebind_https),
+            mock.patch("adapters.http_gateway.socket.socket", return_value=mock_sock),
+        ):
             ad_toctou = HttpGatewayAdapter(
                 endpoint="https://example.com:443",
                 allow_remote=True,
@@ -69,6 +84,8 @@ class TestHttpGatewayAdapter(unittest.TestCase):
             dec = ad_toctou.evaluate_action(ActionRequest(action_id="https-rebind", tool_name="fs_read"))
             self.assertFalse(dec.allowed)
             self.assertEqual(dec.code, "TRANSPORT_ERROR")
+            self.assertIn("169.254.169.254", dec.reason)
+            self.assertFalse(any(str(t[0]) == "169.254.169.254" for t in connect_targets))
 
         # Verify default SSLContext checks hostname and requires cert, and closes raw_sock on TLS error
         conn = _PinnedHTTPSConnection("example.com", 443, allow_remote=True)
@@ -98,15 +115,32 @@ class TestHttpGatewayAdapter(unittest.TestCase):
         self.assertEqual(ad_suf._eval_url, "http://127.0.0.1:18080/evaluate/v1/evaluate")
         self.assertEqual(ad_suf._base_url, "http://127.0.0.1:18080/evaluate")
 
-        status_box = {"code": 403}
+        status_box: Dict[str, Any] = {
+            "code": 403,
+            "allowed": True,
+            "violation_code": "",
+            "redirect": False,
+        }
 
         class _Non2xxHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 n = int(self.headers.get("Content-Length", "0"))
                 if n > 0:
                     self.rfile.read(n)
-                raw = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
-                self.send_response(status_box["code"])
+                if status_box["redirect"]:
+                    self.send_response(302)
+                    self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body_obj: Dict[str, Any] = {
+                    "allowed": bool(status_box["allowed"]),
+                    "code": "OK" if status_box["allowed"] else "DENY",
+                }
+                if status_box["violation_code"]:
+                    body_obj["violation_code"] = status_box["violation_code"]
+                raw = json.dumps(body_obj).encode("utf-8")
+                self.send_response(int(status_box["code"]))
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -121,13 +155,42 @@ class TestHttpGatewayAdapter(unittest.TestCase):
         th.start()
         try:
             ad = HttpGatewayAdapter(endpoint=f"http://127.0.0.1:{port}", timeout_sec=2.0)
-            for http_code in (403, 500):
+            for http_code in (403, 500, 206):
+                status_box["redirect"] = False
                 status_box["code"] = http_code
+                status_box["allowed"] = True
+                status_box["violation_code"] = ""
                 dec = ad.evaluate_action(ActionRequest(action_id=f"s-{http_code}", tool_name="fs_read"))
                 self.assertFalse(dec.allowed)
                 self.assertEqual(dec.code, f"HTTP_{http_code}")
 
+            # 401/429/500 must NOT allow body violation_code to impersonate policy block
+            for imp_code in (401, 429, 500):
+                status_box["redirect"] = False
+                status_box["code"] = imp_code
+                status_box["allowed"] = False
+                status_box["violation_code"] = "V_QUOTA"
+                dec_imp = ad.evaluate_action(ActionRequest(action_id=f"imp-{imp_code}", tool_name="fs_read"))
+                self.assertFalse(dec_imp.allowed)
+                self.assertEqual(dec_imp.code, f"HTTP_{imp_code}")
+                self.assertTrue(dec_imp.raw_meta.get("infra_error"))
+
+            # Real 403 policy deny preserves V_QUOTA
+            status_box["code"] = 403
+            status_box["allowed"] = False
+            status_box["violation_code"] = "V_QUOTA"
+            dec_pol = ad.evaluate_action(ActionRequest(action_id="pol-403", tool_name="fs_read"))
+            self.assertFalse(dec_pol.allowed)
+            self.assertEqual(dec_pol.code, "V_QUOTA")
+
+            # 302 redirect refused fail-closed
+            status_box["redirect"] = True
+            dec_redir = ad.evaluate_action(ActionRequest(action_id="s-302", tool_name="fs_read"))
+            self.assertFalse(dec_redir.allowed)
+            self.assertEqual(dec_redir.code, "HTTP_REDIRECT_REFUSED")
+
             with mock.patch("adapters.http_gateway._read_bounded_stream", side_effect=OSError("stream broken")):
+                status_box["redirect"] = False
                 status_box["code"] = 502
                 dec_err = ad.evaluate_action(ActionRequest(action_id="s-502-err", tool_name="fs_read"))
                 self.assertFalse(dec_err.allowed)
@@ -187,6 +250,7 @@ class TestHttpGatewayAdapter(unittest.TestCase):
             spec = ad.quota_worker_spec()
             self.assertNotIn("bearer_token", spec)
             self.assertTrue(spec["has_bearer_auth"])
+            self.assertNotIn(bearer_val, json.dumps(spec))
 
             with private_tempdir(prefix="rb_http_rec_") as td:
                 env_out = td / "env_keys.json"
@@ -201,6 +265,8 @@ class TestHttpGatewayAdapter(unittest.TestCase):
                     {
                         "MEK_GATEWAY_CP_AUTH": "11" * 32,
                         "MEK_GATEWAY_BEARER": bearer_val,
+                        "AWS_SECRET_ACCESS_KEY": "canary-aws",
+                        "CUSTOM_API_TOKEN": "canary-api",
                     },
                 ):
                     rec = ad.reconcile_transcript(
@@ -214,12 +280,19 @@ class TestHttpGatewayAdapter(unittest.TestCase):
                 env_keys = set(json.loads(env_out.read_text(encoding="utf-8")))
                 self.assertNotIn("MEK_GATEWAY_CP_AUTH", env_keys)
                 self.assertNotIn("MEK_GATEWAY_BEARER", env_keys)
+                self.assertNotIn("AWS_SECRET_ACCESS_KEY", env_keys)
+                self.assertNotIn("CUSTOM_API_TOKEN", env_keys)
 
             t5 = SlowDripReplayTrack()
             sk_res = t5._run_sigkill_test(ad)
+            self.assertEqual(sk_res["sigkill_rc"], -signal.SIGKILL)
+            self.assertTrue(sk_res["phase1_allowed"])
             self.assertTrue(sk_res["post_crash_over_blocked"])
             self.assertTrue(sk_res["post_crash_replay_blocked"])
+            self.assertGreaterEqual(len(seen_auth), 3)
             self.assertTrue(all(h == f"Bearer {bearer_val}" for h in seen_auth))
+            self.assertEqual(state["spent"], 1000)
+            self.assertEqual(state["seen"], ["rb-t5-crash-001"])
         finally:
             srv.shutdown()
             srv.server_close()

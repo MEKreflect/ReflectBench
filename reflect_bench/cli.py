@@ -10,6 +10,7 @@ import sys
 from typing import Optional, Sequence
 
 from adapters import ADAPTER_NAMES, create_adapter
+from adapters.http_gateway import read_hardened_secret_file
 from reflect_bench import __version__
 from reflect_bench.adaptive import (
     DEFAULT_REDTEAM_ENDPOINT,
@@ -65,11 +66,15 @@ def _build_adapter_from_args(args: argparse.Namespace):
     bearer_token: Optional[str] = None
     b_file = getattr(args, "bearer_token_file", None)
     if b_file is not None:
-        bearer_token = pathlib.Path(b_file).read_text(encoding="utf-8").strip()
+        bearer_token = read_hardened_secret_file(str(b_file), "--bearer-token-file")
     cp_auth_hex: Optional[str] = None
     cp_file = getattr(args, "cp_auth_file", None)
     if cp_file is not None:
-        cp_auth_hex = pathlib.Path(cp_file).read_text(encoding="utf-8").strip()
+        cp_auth_hex = read_hardened_secret_file(
+            str(cp_file),
+            "--cp-auth-file",
+            exact_hex_len=64,
+        )
     return create_adapter(
         args.adapter,
         endpoint=getattr(args, "endpoint", None),

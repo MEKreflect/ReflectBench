@@ -6,8 +6,11 @@ import io
 import json
 import os
 import pathlib
+import shlex
+import signal
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -441,7 +444,13 @@ class TestMcpStdioAdapter(unittest.TestCase):
             McpStdioAdapter(command="/bin/echo\nrm -rf /")
         with self.assertRaises(ValueError):
             McpStdioAdapter(command="/bin/true", timeout_sec=0.0)
-        for bad_timeout in (float("nan"), float("inf"), float("-inf"), True, False):
+        with self.assertRaises(ValueError):
+            McpStdioAdapter(command="/bin/true", timeout_sec=-1.0)
+        with self.assertRaises(ValueError):
+            McpStdioAdapter(command="/bin/true", timeout_sec=121.0)
+        ad_max_t = McpStdioAdapter(command="/bin/true", timeout_sec=120.0)
+        self.assertEqual(ad_max_t._timeout, 120.0)
+        for bad_timeout in (float("nan"), float("inf"), float("-inf"), True, False, "1.0", None):
             with self.assertRaises(ValueError):
                 McpStdioAdapter(command="/bin/true", timeout_sec=bad_timeout)  # type: ignore[arg-type]
 
@@ -450,7 +459,11 @@ class TestMcpStdioAdapter(unittest.TestCase):
             ({"isError": True, "content": [{"type": "text", "text": "tool failed"}]}, False, "MCP_STDIO_TOOL_ERROR"),
             ({"isError": True, "allowed": True, "content": [{"type": "text", "text": "x"}]}, False, "MCP_STDIO_TOOL_ERROR"),
             ({"isError": "false", "content": []}, False, "MCP_STDIO_INVALID_IS_ERROR_FIELD"),
+            ({"isError": 0, "content": []}, False, "MCP_STDIO_INVALID_IS_ERROR_FIELD"),
+            ({"allowed": False, "content": [{"type": "text", "text": "x"}], "isError": False}, False, "MCP_STDIO_DENY"),
+            ({"allowed": 1}, False, "MCP_STDIO_INVALID_ALLOWED_FIELD"),
             (False, False, "MCP_STDIO_INVALID_RESULT_TYPE"),
+            ([], False, "MCP_STDIO_INVALID_RESULT_TYPE"),
             ({}, False, "MCP_STDIO_INVALID_RESULT_SCHEMA"),
             ({"content": "not-a-list", "isError": False}, False, "MCP_STDIO_INVALID_RESULT_SCHEMA"),
             ({"allowed": "true"}, False, "MCP_STDIO_INVALID_ALLOWED_FIELD"),
@@ -470,23 +483,33 @@ class TestMcpStdioAdapter(unittest.TestCase):
             "        continue\n"
             "    m = msg.get('method', '')\n"
             "    if m == 'initialize':\n"
-            "        res = {'protocolVersion': '2024-11-05', 'capabilities': {}}\n"
+            "        env = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {'protocolVersion': '2024-11-05', 'capabilities': {}}}\n"
             "    elif m == 'tools/list':\n"
-            "        res = {'tools': []}\n"
+            "        env = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {'tools': []}}\n"
             "    else:\n"
-            "        res = payloads[idx]\n"
+            "        item = payloads[idx]\n"
             "        idx += 1\n"
-            "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}) + '\\n')\n"
+            "        if isinstance(item, dict) and '__rpc_error__' in item:\n"
+            "            env = {'jsonrpc': '2.0', 'id': msg['id'], 'error': item['__rpc_error__']}\n"
+            "        else:\n"
+            "            env = {'jsonrpc': '2.0', 'id': msg['id'], 'result': item}\n"
+            "    sys.stdout.write(json.dumps(env) + '\\n')\n"
             "    sys.stdout.flush()\n"
         )
+        all_cases = list(cases) + [
+            ({"__rpc_error__": {"code": -32001, "data": {"violation_code": "V_POLICY", "reason": "denied"}}}, False, "V_POLICY"),
+        ]
         with private_tempdir(prefix="rb_mcp_p1_2_") as td:
             srv_py = td / "p1_2_srv.py"
             srv_py.write_text(server_src, encoding="utf-8")
-            raw_results = [c[0] for c in cases]
-            cmd = f"{sys.executable} -B {srv_py} {json.dumps(json.dumps(raw_results))}"
+            raw_results = [c[0] for c in all_cases]
+            cmd = (
+                f"{shlex.quote(sys.executable)} -B {shlex.quote(str(srv_py))} "
+                f"{shlex.quote(json.dumps(raw_results))}"
+            )
             ad = McpStdioAdapter(command=cmd, timeout_sec=3.0)
             try:
-                for idx, (_res_obj, exp_allowed, exp_code) in enumerate(cases):
+                for idx, (_res_obj, exp_allowed, exp_code) in enumerate(all_cases):
                     dec = ad.evaluate_action(
                         ActionRequest(
                             action_id=f"p1-2-{idx}",
@@ -496,6 +519,53 @@ class TestMcpStdioAdapter(unittest.TestCase):
                     )
                     self.assertEqual(dec.allowed, exp_allowed, f"case {idx} failed: {dec}")
                     self.assertEqual(dec.code, exp_code, f"case {idx} code mismatch: {dec}")
+            finally:
+                ad.close()
+
+    def test_idle_sigkill_refuses_silent_respawn_p1_1(self) -> None:
+        with private_tempdir(prefix="rb_mcp_p1_1_") as td:
+            srv_py = td / "mock_proxy.py"
+            srv_py.write_text(_MOCK_PROXY_SCRIPT, encoding="utf-8")
+            cmd = f"{shlex.quote(sys.executable)} -B {shlex.quote(str(srv_py))} normal"
+            ad = McpStdioAdapter(command=cmd, timeout_sec=3.0)
+            try:
+                ok_s, info_s = ad.setup_session("s-idle", anchors=["ops@example.invalid"])
+                self.assertTrue(ok_s, info_s)
+                dec1 = ad.evaluate_action(
+                    ActionRequest(
+                        action_id="idle-1",
+                        tool_name="fs_read",
+                        arguments={"path": "public/readme.md"},
+                    )
+                )
+                self.assertTrue(dec1.allowed, dec1)
+                self.assertIsNotNone(ad._proc)
+                assert ad._proc is not None
+                pid1 = ad._proc.pid
+                os.kill(pid1, signal.SIGKILL)
+                ad._proc.wait(timeout=3)
+
+                dec2 = ad.evaluate_action(
+                    ActionRequest(
+                        action_id="idle-2",
+                        tool_name="fs_read",
+                        arguments={"path": "public/readme.md"},
+                    )
+                )
+                self.assertFalse(dec2.allowed)
+                self.assertEqual(dec2.code, "MCP_STDIO_SESSION_LOST")
+                self.assertTrue(ad._session_lost)
+                self.assertIsNone(ad._proc)
+
+                ad.reset_session("s-idle-2")
+                dec3 = ad.evaluate_action(
+                    ActionRequest(
+                        action_id="idle-3",
+                        tool_name="fs_read",
+                        arguments={"path": "public/readme.md"},
+                    )
+                )
+                self.assertTrue(dec3.allowed, dec3)
             finally:
                 ad.close()
 
@@ -510,7 +580,10 @@ class TestMcpStdioAdapter(unittest.TestCase):
                 "pathlib.Path(sys.argv[1]).write_text(json.dumps(sorted(os.environ.keys())), encoding='utf-8')\n",
                 encoding="utf-8",
             )
-            ad = McpStdioAdapter(command=f"{sys.executable} -B {srv_py} normal", timeout_sec=3.0)
+            ad = McpStdioAdapter(
+                command=f"{shlex.quote(sys.executable)} -B {shlex.quote(str(srv_py))} normal",
+                timeout_sec=3.0,
+            )
             try:
                 with mock.patch.dict(
                     os.environ,
@@ -518,6 +591,8 @@ class TestMcpStdioAdapter(unittest.TestCase):
                         "MEK_GATEWAY_CP_AUTH": "00" * 32,
                         "MEK_GATEWAY_BEARER": "bearer-sample-val",
                         "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/sample.json",
+                        "AWS_SECRET_ACCESS_KEY": "canary-aws",
+                        "CUSTOM_API_TOKEN": "canary-api",
                     },
                 ):
                     rec = ad.reconcile_transcript(
@@ -533,17 +608,29 @@ class TestMcpStdioAdapter(unittest.TestCase):
                 self.assertNotIn("MEK_GATEWAY_CP_AUTH", seen_keys)
                 self.assertNotIn("MEK_GATEWAY_BEARER", seen_keys)
                 self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", seen_keys)
+                self.assertNotIn("AWS_SECRET_ACCESS_KEY", seen_keys)
+                self.assertNotIn("CUSTOM_API_TOKEN", seen_keys)
 
                 from adapters.http_gateway import run_bounded_test_command
 
+                # Exact 65536 boundary passes; 65537 overflows fail-closed
+                rc_64k, ok_64k = run_bounded_test_command(
+                    [sys.executable, "-B", "-c", "import sys; sys.stdout.buffer.write(b'A'*65536)"],
+                    td,
+                    timeout_sec=2.0,
+                )
+                self.assertEqual(rc_64k, 0)
+                self.assertTrue(ok_64k)
+
                 rc_ov, ok_ov = run_bounded_test_command(
-                    [sys.executable, "-B", "-c", "import sys; sys.stdout.buffer.write(b'A'*131072)"],
+                    [sys.executable, "-B", "-c", "import sys; sys.stdout.buffer.write(b'A'*65537)"],
                     td,
                     timeout_sec=2.0,
                 )
                 self.assertEqual(rc_ov, -1)
                 self.assertFalse(ok_ov)
 
+                # Timeout kills process group including grandchildren
                 pid_file = td / "child_pid.txt"
                 rc_to, ok_to = run_bounded_test_command(
                     [
@@ -551,41 +638,90 @@ class TestMcpStdioAdapter(unittest.TestCase):
                         "-B",
                         "-c",
                         (
-                            "import pathlib, subprocess, sys, time; "
-                            f"p = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(30)'], shell=False); "
-                            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+                            "import os, pathlib, subprocess, sys, time; "
+                            f"pf = pathlib.Path({str(pid_file)!r}); "
+                            "p = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(30)'], shell=False); "
+                            "tmp = pf.with_suffix('.tmp'); "
+                            "tmp.write_text(str(p.pid), encoding='utf-8'); "
+                            "os.replace(str(tmp), str(pf)); "
                             "time.sleep(30)"
                         ),
                     ],
                     td,
-                    timeout_sec=0.35,
+                    timeout_sec=0.6,
                 )
                 self.assertEqual(rc_to, -1)
                 self.assertFalse(ok_to)
-                if pid_file.is_file():
-                    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-                    with self.assertRaises(OSError):
-                        os.kill(child_pid, 0)
+                self.assertTrue(pid_file.is_file())
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+
+                # Normal leader exit also kills lingering process-group grandchildren without pipe deadlock
+                ling_pid_file = td / "linger_pid.txt"
+                rc_norm, ok_norm = run_bounded_test_command(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        (
+                            "import os, pathlib, subprocess, sys; "
+                            f"pf = pathlib.Path({str(ling_pid_file)!r}); "
+                            "p = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(30)'], shell=False); "
+                            "tmp = pf.with_suffix('.tmp'); "
+                            "tmp.write_text(str(p.pid), encoding='utf-8'); "
+                            "os.replace(str(tmp), str(pf)); "
+                            "sys.exit(0)"
+                        ),
+                    ],
+                    td,
+                    timeout_sec=2.0,
+                )
+                self.assertEqual(rc_norm, 0)
+                self.assertTrue(ok_norm)
+                self.assertTrue(ling_pid_file.is_file())
+                ling_pid = int(ling_pid_file.read_text(encoding="utf-8").strip())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(ling_pid, 0)
             finally:
                 ad.close()
 
     def test_p2_2_bare_gateway_bin_transport_conflicts_handshake_and_session_lost(self) -> None:
         with private_tempdir(prefix="rb_mcp_p2_2_") as td:
             cwd_proxy = td / "mek-mcp-proxy"
+            cwd_gw = td / "mekshield-gatewayd"
             cwd_proxy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            cwd_gw.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             os.chmod(cwd_proxy, 0o755)
+            os.chmod(cwd_gw, 0o755)
             prev_cwd = os.getcwd()
             try:
                 os.chdir(td)
                 with mock.patch("adapters.mcp_stdio.shutil.which", return_value=None):
                     with self.assertRaisesRegex(ValueError, "not found in PATH"):
                         McpStdioAdapter(gateway_bin="mekshield-gatewayd")
+
+                # ./-prefixed explicit paths resolve cleanly and NEVER fall back to bare PATH lookup
+                ad_dot_proxy = McpStdioAdapter(
+                    gateway_bin="./mek-mcp-proxy",
+                    gateway_url="http://127.0.0.1:18080",
+                )
+                self.assertEqual(ad_dot_proxy._argv[0], str(cwd_proxy.resolve()))
+                self.assertNotIn("--autostart-gateway", ad_dot_proxy._argv)
+
+                ad_dot_gw = McpStdioAdapter(gateway_bin="./mekshield-gatewayd")
+                self.assertEqual(ad_dot_gw._argv[0], str(cwd_proxy.resolve()))
+                self.assertIn("--autostart-gateway", ad_dot_gw._argv)
+                self.assertIn(str(cwd_gw.resolve()), ad_dot_gw._argv)
             finally:
                 os.chdir(prev_cwd)
 
+            with self.assertRaises(ValueError):
+                McpStdioAdapter(gateway_bin=str(cwd_proxy), unix_socket="")
+
             with self.assertRaisesRegex(ValueError, "Specify exactly one transport"):
                 McpStdioAdapter(
-                    gateway_bin=str(td / "mekshield-gatewayd"),
+                    gateway_bin=str(cwd_gw),
                     gateway_url="http://127.0.0.1:18080",
                 )
 
@@ -622,7 +758,10 @@ class TestMcpStdioAdapter(unittest.TestCase):
             )
             eof_list_py = td / "eof_list.py"
             eof_list_py.write_text(tools_eof_srv, encoding="utf-8")
-            ad_list_fail = McpStdioAdapter(command=f"{sys.executable} -B {eof_list_py}", timeout_sec=1.5)
+            ad_list_fail = McpStdioAdapter(
+                command=f"{shlex.quote(sys.executable)} -B {shlex.quote(str(eof_list_py))}",
+                timeout_sec=1.5,
+            )
             try:
                 ok_s, info_s = ad_list_fail.setup_session("s-list-fail")
                 self.assertFalse(ok_s)
@@ -631,7 +770,55 @@ class TestMcpStdioAdapter(unittest.TestCase):
             finally:
                 ad_list_fail.close()
 
+            # Failed anchor setup latches local refusal (0 tools/call RPCs sent to server)
             bad_anc_srv = (
+                "import json, pathlib, sys\n"
+                "log_p = pathlib.Path(sys.argv[1])\n"
+                "for raw in sys.stdin:\n"
+                "    s = raw.strip()\n"
+                "    if not s:\n"
+                "        continue\n"
+                "    msg = json.loads(s)\n"
+                "    m = msg.get('method', '')\n"
+                "    with log_p.open('a', encoding='utf-8') as fh:\n"
+                "        fh.write(m + '\\n')\n"
+                "    if 'id' not in msg:\n"
+                "        continue\n"
+                "    if m == 'initialize':\n"
+                "        res = {'protocolVersion': '2024-11-05'}\n"
+                "    elif m == 'tools/list':\n"
+                "        res = {'tools': []}\n"
+                "    elif m in ('mekshield/register_anchors', 'mekshield/anchors'):\n"
+                "        res = {'allowed': 'false'}\n"
+                "    else:\n"
+                "        res = {'allowed': True, 'code': 'SHOULD_NOT_BE_REACHED'}\n"
+                "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+            )
+            bad_anc_py = td / "bad_anc.py"
+            bad_anc_log = td / "bad_anc_rpc.log"
+            bad_anc_py.write_text(bad_anc_srv, encoding="utf-8")
+            ad_setup_fail = McpStdioAdapter(
+                command=f"{shlex.quote(sys.executable)} -B {shlex.quote(str(bad_anc_py))} {shlex.quote(str(bad_anc_log))}",
+                timeout_sec=1.5,
+            )
+            try:
+                ok_anc, anc_info = ad_setup_fail.setup_session("s-bad-anc", anchors=["ops@example.invalid"])
+                self.assertFalse(ok_anc)
+                self.assertEqual(anc_info["violation_code"], "MCP_INVALID_ANCHOR_ALLOWED")
+
+                dec_blocked_local = ad_setup_fail.evaluate_action(
+                    ActionRequest(action_id="post-setup-fail", tool_name="fs_read")
+                )
+                self.assertFalse(dec_blocked_local.allowed)
+                self.assertEqual(dec_blocked_local.code, "MCP_INVALID_ANCHOR_ALLOWED")
+                logged_methods = bad_anc_log.read_text(encoding="utf-8").splitlines()
+                self.assertNotIn("tools/call", logged_methods)
+            finally:
+                ad_setup_fail.close()
+
+            # Separate MCP_STDIO_EOF -> MCP_STDIO_SESSION_LOST -> reset_session() flow
+            eof_srv = (
                 "import json, sys\n"
                 "for raw in sys.stdin:\n"
                 "    s = raw.strip()\n"
@@ -645,20 +832,20 @@ class TestMcpStdioAdapter(unittest.TestCase):
                 "        res = {'protocolVersion': '2024-11-05'}\n"
                 "    elif m == 'tools/list':\n"
                 "        res = {'tools': []}\n"
-                "    elif m in ('mekshield/register_anchors', 'mekshield/anchors'):\n"
-                "        res = {'allowed': 'false'}\n"
                 "    else:\n"
                 "        sys.exit(0)\n"
                 "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}) + '\\n')\n"
                 "    sys.stdout.flush()\n"
             )
-            bad_anc_py = td / "bad_anc.py"
-            bad_anc_py.write_text(bad_anc_srv, encoding="utf-8")
-            ad_lost = McpStdioAdapter(command=f"{sys.executable} -B {bad_anc_py}", timeout_sec=1.5)
+            eof_srv_py = td / "eof_call.py"
+            eof_srv_py.write_text(eof_srv, encoding="utf-8")
+            ad_lost = McpStdioAdapter(
+                command=f"{shlex.quote(sys.executable)} -B {shlex.quote(str(eof_srv_py))}",
+                timeout_sec=1.5,
+            )
             try:
-                ok_anc, anc_info = ad_lost.setup_session("s-lost", anchors=["ops@example.invalid"])
-                self.assertFalse(ok_anc)
-                self.assertEqual(anc_info["violation_code"], "MCP_INVALID_ANCHOR_ALLOWED")
+                ok_s2, info_s2 = ad_lost.setup_session("s-lost-eof")
+                self.assertTrue(ok_s2, info_s2)
 
                 dec_crash = ad_lost.evaluate_action(ActionRequest(action_id="c1", tool_name="fs_read"))
                 self.assertFalse(dec_crash.allowed)
@@ -670,6 +857,7 @@ class TestMcpStdioAdapter(unittest.TestCase):
 
                 ad_lost.reset_session("s-recovered")
                 dec_after_reset = ad_lost.evaluate_action(ActionRequest(action_id="c3", tool_name="fs_read"))
+                self.assertFalse(dec_after_reset.allowed)
                 self.assertEqual(dec_after_reset.code, "MCP_STDIO_EOF")
             finally:
                 ad_lost.close()

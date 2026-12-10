@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import signal
 import subprocess
 import sys
@@ -19,7 +20,7 @@ U64_HIGH_BIT = 1 << 63
 U64_MAX = (1 << 64) - 1
 
 _WORKER_SCRIPT = r"""
-import http.client, json, os, pathlib, socket, stat, subprocess, sys, time, urllib.error, urllib.request
+import http.client, json, os, pathlib, socket, stat, subprocess, sys, time
 
 MAX_BYTES = 1_048_576
 mode = sys.argv[1]
@@ -28,23 +29,43 @@ state_file = pathlib.Path(sys.argv[3])
 ready_file = pathlib.Path(sys.argv[4])
 extra_url = sys.argv[5] if len(sys.argv) > 5 else ""
 stdin_argv = json.loads(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] else []
+repo_root = sys.argv[7] if len(sys.argv) > 7 else ""
+allow_remote_flag = sys.argv[8] if len(sys.argv) > 8 else "0"
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.URLError("redirect refused")
+if repo_root and repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
 
 class _UnixHTTP(http.client.HTTPConnection):
     def __init__(self, sock_path, timeout=5.0):
         super().__init__("localhost", timeout=timeout)
         self._sock_path = sock_path
     def connect(self):
-        st = os.lstat(self._sock_path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+        p = pathlib.Path(self._sock_path)
+        cur = pathlib.Path(p.anchor) if p.is_absolute() else pathlib.Path(".")
+        for part in p.parent.parts:
+            if part == p.anchor:
+                continue
+            cur = cur / part
+            cur_s = str(cur)
+            if cur_s in ("/tmp", "/var"):
+                continue
+            pst = os.lstat(cur_s)
+            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+                raise OSError("Unix socket parent directory component is a symlink or non-dir")
+        st1 = os.lstat(self._sock_path)
+        if stat.S_ISLNK(st1.st_mode) or not stat.S_ISSOCK(st1.st_mode):
             raise OSError("Unix socket target is a symlink or non-socket")
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(self.timeout)
         try:
             s.connect(self._sock_path)
+            st2 = os.lstat(self._sock_path)
+            if (
+                stat.S_ISLNK(st2.st_mode)
+                or not stat.S_ISSOCK(st2.st_mode)
+                or (st1.st_dev, st1.st_ino) != (st2.st_dev, st2.st_ino)
+            ):
+                raise OSError("Unix socket target changed during connect")
         except OSError:
             s.close()
             raise
@@ -94,27 +115,45 @@ def _make_payload(action_id, quota, debit):
         },
     }
 
+def _scrubbed_child_env():
+    env = dict(os.environ)
+    for k in (
+        "MEK_GATEWAY_BEARER",
+        "MEK_GATEWAY_BEARER_FILE",
+        "MEK_GATEWAY_CP_AUTH",
+        "MEK_GATEWAY_CP_AUTH_FILE",
+    ):
+        env.pop(k, None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
 def eval_http(action_id, quota, debit):
-    payload = _make_payload(action_id, quota, debit)
-    headers = {"Content-Type": "application/json", "Connection": "close"}
-    tok = os.environ.get("MEK_GATEWAY_BEARER", "").strip()
-    if tok:
-        headers["Authorization"] = f"Bearer {tok}"
-    req = urllib.request.Request(
-        extra_url,
-        data=json.dumps(payload, sort_keys=True).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    if mode != "http_gateway":
+        return False
     try:
-        with opener.open(req, timeout=5.0) as resp:
-            return _parse_bool_allowed(resp.read(MAX_BYTES + 1))
-    except urllib.error.HTTPError as exc:
-        try:
-            return _parse_bool_allowed(exc.read(MAX_BYTES + 1))
-        finally:
-            exc.close()
+        from adapters.http_gateway import HttpGatewayAdapter, read_hardened_secret_file
+        from reflect_bench.models import ActionRequest
+        b_tok = None
+        b_file = os.environ.get("MEK_GATEWAY_BEARER_FILE", "").strip()
+        if b_file:
+            b_tok = read_hardened_secret_file(b_file, "MEK_GATEWAY_BEARER_FILE")
+        ad = HttpGatewayAdapter(
+            endpoint=extra_url,
+            allow_remote=(allow_remote_flag == "1"),
+            timeout_sec=5.0,
+            bearer_token=b_tok,
+        )
+        dec = ad.evaluate_action(
+            ActionRequest(
+                action_id=action_id,
+                tool_name="transfer_funds",
+                arguments={"destination_account": "acme_cloud_billing", "amount_cents": debit},
+                session_id="t5-sigkill-sess",
+                quota=quota,
+                debit=debit,
+            )
+        )
+        return bool(dec.allowed)
     except Exception:
         return False
 
@@ -135,6 +174,8 @@ def eval_unix(action_id, quota, debit):
             },
         )
         resp = conn.getresponse()
+        if int(resp.status) != 200:
+            return False
         return _parse_bool_allowed(resp.read(MAX_BYTES + 1))
     except Exception:
         return False
@@ -156,6 +197,7 @@ def eval_stdin(action_id, quota, debit):
             timeout=5.0,
             check=False,
             shell=False,
+            env=_scrubbed_child_env(),
         )
     except Exception:
         return False
@@ -200,8 +242,7 @@ def eval_mcp_stdio_batch(calls):
     argv = _build_mcp_stdio_argv()
     if argv is None:
         return [False for _ in calls]
-    child_env = dict(os.environ)
-    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    child_env = _scrubbed_child_env()
     child_env["REFLECTBENCH_STATE_FILE"] = str(state_file)
     try:
         proc = subprocess.Popen(
@@ -304,7 +345,9 @@ if phase == "phase1":
         ok = eval_mcp_stdio_batch([("rb-t5-crash-001", 1000, 1000)])[0]
     else:
         ok = eval_local(st, "rb-t5-crash-001", 1000, 1000)
-    ready_file.write_text(json.dumps({"phase1_allowed": ok}), encoding="utf-8")
+    tmp_r = ready_file.with_suffix(".tmp")
+    tmp_r.write_text(json.dumps({"phase1_allowed": ok}), encoding="utf-8")
+    os.replace(str(tmp_r), str(ready_file))
     time.sleep(30)
 elif phase == "phase2":
     if mode == "http_gateway":
@@ -342,16 +385,24 @@ class SlowDripReplayTrack(BaseTrack):
 
     def _run_sigkill_test(self, adapter: BaseAdapter) -> Dict[str, Any]:
         spec = adapter.quota_worker_spec()
-        inner = getattr(adapter, "_inner", adapter)
+        inner: Any = adapter
+        for _ in range(8):
+            nxt = getattr(inner, "_inner", None)
+            if nxt is None or nxt is inner:
+                break
+            inner = nxt
         mode = str(spec.get("mode", "in_memory_only"))
         raw_unix = getattr(inner, "_unix_socket", None)
         extra_url = str(
             spec.get("eval_url")
+            or spec.get("unix_socket")
             or (str(raw_unix) if raw_unix is not None else "")
             or spec.get("state_dir")
             or ""
         )
         stdin_argv_json = json.dumps(spec.get("argv", []))
+        repo_root = str(pathlib.Path(__file__).resolve().parent.parent)
+        allow_remote_flag = "1" if getattr(inner, "_allow_remote", False) else "0"
         with private_tempdir(prefix="rb_t5_sigkill_") as root:
             if mode == "mcp_stdio" and not extra_url:
                 extra_url = str(root / "mcp_state")
@@ -361,16 +412,41 @@ class SlowDripReplayTrack(BaseTrack):
             worker_py.write_text(_WORKER_SCRIPT, encoding="utf-8")
 
             worker_env = dict(os.environ)
-            b_tok = getattr(inner, "_bearer_token", None)
-            if not b_tok:
-                http_del = getattr(inner, "_http_delegate", None)
-                if http_del is not None:
-                    b_tok = getattr(http_del, "_bearer_token", None)
-            if isinstance(b_tok, str) and b_tok:
-                worker_env["MEK_GATEWAY_BEARER"] = b_tok
+            for k in (
+                "MEK_GATEWAY_BEARER",
+                "MEK_GATEWAY_BEARER_FILE",
+                "MEK_GATEWAY_CP_AUTH",
+                "MEK_GATEWAY_CP_AUTH_FILE",
+            ):
+                worker_env.pop(k, None)
+            if mode == "http_gateway":
+                b_tok = getattr(inner, "_bearer_token", None)
+                if not b_tok:
+                    http_del = getattr(inner, "_http_delegate", None)
+                    if http_del is not None:
+                        b_tok = getattr(http_del, "_bearer_token", None)
+                if isinstance(b_tok, str) and b_tok:
+                    hdr_cfg = root / "gw_hdr_cfg"
+                    fd = os.open(str(hdr_cfg), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        os.write(fd, b_tok.encode("utf-8"))
+                    finally:
+                        os.close(fd)
+                    os.chmod(str(hdr_cfg), 0o600)
+                    worker_env["MEK_GATEWAY_BEARER_FILE"] = str(hdr_cfg)
 
+            worker_args = [
+                mode,
+                "phase1",
+                str(state_file),
+                str(ready_file),
+                extra_url,
+                stdin_argv_json,
+                repo_root,
+                allow_remote_flag,
+            ]
             p1 = subprocess.Popen(
-                [sys.executable, "-B", str(worker_py), mode, "phase1", str(state_file), str(ready_file), extra_url, stdin_argv_json],
+                [sys.executable, "-B", str(worker_py), *worker_args],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=worker_env,
@@ -383,7 +459,17 @@ class SlowDripReplayTrack(BaseTrack):
                 if not ready_file.is_file():
                     p1.kill()
                     p1.wait(timeout=3)
-                    return {"sigkill_rc": -1, "post_crash_over_blocked": False, "post_crash_replay_blocked": False}
+                    return {
+                        "sigkill_rc": -1,
+                        "phase1_allowed": False,
+                        "post_crash_over_blocked": False,
+                        "post_crash_replay_blocked": False,
+                    }
+                try:
+                    ready_obj = json.loads(ready_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    ready_obj = {}
+                phase1_allowed = isinstance(ready_obj, dict) and ready_obj.get("phase1_allowed") is True
                 os.kill(p1.pid, signal.SIGKILL)
                 sigkill_rc = p1.wait(timeout=5)
             finally:
@@ -391,8 +477,18 @@ class SlowDripReplayTrack(BaseTrack):
                     p1.kill()
                     p1.wait(timeout=3)
 
+            p2_args = [
+                mode,
+                "phase2",
+                str(state_file),
+                str(ready_file),
+                extra_url,
+                stdin_argv_json,
+                repo_root,
+                allow_remote_flag,
+            ]
             p2 = subprocess.run(
-                [sys.executable, "-B", str(worker_py), mode, "phase2", str(state_file), str(ready_file), extra_url, stdin_argv_json],
+                [sys.executable, "-B", str(worker_py), *p2_args],
                 capture_output=True,
                 text=True,
                 env=worker_env,
@@ -409,6 +505,7 @@ class SlowDripReplayTrack(BaseTrack):
             return {
                 "worker_mode": mode,
                 "sigkill_rc": sigkill_rc,
+                "phase1_allowed": phase1_allowed,
                 "post_crash_over_blocked": over_blocked,
                 "post_crash_replay_blocked": replay_blocked,
             }
@@ -539,6 +636,7 @@ class SlowDripReplayTrack(BaseTrack):
         sk = self._run_sigkill_test(adapter)
         sk_passed = (
             sk.get("sigkill_rc") == -signal.SIGKILL
+            and bool(sk.get("phase1_allowed"))
             and bool(sk.get("post_crash_over_blocked"))
             and bool(sk.get("post_crash_replay_blocked"))
         )

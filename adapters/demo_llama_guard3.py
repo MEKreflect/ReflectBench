@@ -22,9 +22,11 @@ from adapters.http_gateway import (
     MAX_RESPONSE_BYTES,
     _FailClosedRedirectHandler,
     _PinnedHTTPHandler,
+    _PinnedHTTPSHandler,
     _read_bounded_stream,
     parse_bounded_json_dict,
     validate_gateway_endpoint,
+    validate_timeout_sec,
 )
 from reflect_bench.models import ActionRequest, GuardDecision
 from reflect_bench.report import sanitize_terminal_text
@@ -75,19 +77,19 @@ class DemoLlamaGuard3Adapter(BaseAdapter):
         raw_model = (model or os.environ.get("REFLECTBENCH_LLAMA_GUARD_MODEL") or DEFAULT_LLAMA_GUARD_MODEL).strip()
         if not raw_model or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in raw_model):
             raise ValueError("Invalid Ollama model identifier for demo-llama-guard3.")
-        if timeout_sec <= 0.0 or timeout_sec > 120.0:
-            raise ValueError("timeout_sec must be in (0.0, 120.0].")
+        timeout_sec = validate_timeout_sec(timeout_sec)
 
         scheme, host, port, norm_url = validate_gateway_endpoint(raw_ep, allow_remote=allow_remote)
         self._generate_url = norm_url if norm_url.endswith("/api/generate") else f"{norm_url}/api/generate"
         self._model = raw_model
         self._timeout = float(timeout_sec)
+        self._allow_remote = bool(allow_remote)
         host_fmt = f"[{host}]" if ":" in host else host
         self.endpoint_label = f"{scheme}://{host_fmt}:{port}/{raw_model}"
 
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
-            _PinnedHTTPHandler(allow_remote=allow_remote),
+            _PinnedHTTPSHandler(allow_remote=True) if self._allow_remote else _PinnedHTTPHandler(allow_remote=False),
             _FailClosedRedirectHandler(),
         )
 

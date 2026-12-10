@@ -286,15 +286,23 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
             with self.assertRaises(ValueError):
                 create_adapter("demo-mekshield-gateway", unix_socket=str(sym_file))
 
-            # Trailing CRLF/whitespace in explicit bearer_token must be rejected fail-closed.
+            # Trailing CRLF/whitespace in explicit bearer_token must be rejected; clean token succeeds.
             with self.assertRaises(ValueError):
                 create_adapter("http-gateway", endpoint="http://127.0.0.1:18080", bearer_token="abc\r\n")
+            ad_clean = create_adapter("http-gateway", endpoint="http://127.0.0.1:18080", bearer_token="abc-clean-123")
+            self.assertTrue(ad_clean.quota_worker_spec()["has_bearer_auth"])
 
             # Missing cp_auth_hex in UDS mode must fail closed on register_session_anchors.
             ad_no_cp = create_adapter("demo-mekshield-gateway", unix_socket=str(sock_file))
             ok_unauth, unauth_resp = ad_no_cp.register_session_anchors("sess-1", ["ops@standin.local"])  # type: ignore[attr-defined]
             self.assertFalse(ok_unauth)
             self.assertEqual(unauth_resp["violation_code"], "CP_AUTH_UNCONFIGURED")
+
+            # Wrong cp_auth_hex must be rejected by server with 403 CONTROL_PLANE_CAPABILITY_REQUIRED.
+            ad_wrong_cp = create_adapter("demo-mekshield-gateway", unix_socket=str(sock_file), cp_auth_hex="cd" * 32)
+            ok_wrong, wrong_resp = ad_wrong_cp.register_session_anchors("sess-1", ["ops@standin.local"])  # type: ignore[attr-defined]
+            self.assertFalse(ok_wrong)
+            self.assertEqual(wrong_resp["violation_code"], "CONTROL_PLANE_CAPABILITY_REQUIRED")
 
             # CRLF/control chars in UDS extra_headers must raise ValueError.
             with self.assertRaises(ValueError):
@@ -305,8 +313,8 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
             ok_anc, anc_resp = ad.register_session_anchors("sess-1", ["ops@standin.local"])  # type: ignore[attr-defined]
             self.assertTrue(ok_anc)
             self.assertEqual(anc_resp["violation_code"], "OK")
-            self.assertEqual(len(seen_cap_headers), 1)
-            self.assertTrue(seen_cap_headers[0].startswith("v1:hmac:session_anchors:"))
+            self.assertEqual(len(seen_cap_headers), 2)
+            self.assertTrue(seen_cap_headers[-1].startswith("v1:hmac:session_anchors:"))
 
             dec = ad.evaluate_action(ActionRequest(action_id="u1", tool_name="fs_write", arguments={"path": ".env"}))
             self.assertFalse(dec.allowed)
@@ -320,6 +328,92 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                 sock_file.unlink()
             if sock_dir.exists():
                 sock_dir.rmdir()
+
+    def test_cli_hardened_auth_files_mode_symlink_empty_crlf_and_hex(self) -> None:
+        from reflect_bench.cli import main as cli_main
+
+        with private_tempdir(prefix="rb_auth_files_") as td:
+            auth_cfg = td / "auth_cfg.txt"
+            hmac_hex = td / "hmac_hex.txt"
+            auth_cfg.write_text("clean-bearer-val\n", encoding="utf-8")
+            hmac_hex.write_text(("ef" * 32) + "\n", encoding="utf-8")
+            os.chmod(auth_cfg, 0o600)
+            os.chmod(hmac_hex, 0o600)
+
+            out_sc = td / "sc.json"
+            # Positive control: 0600 clean auth files pass CLI argument parsing and run
+            class _QuickHandler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self) -> None:
+                    n = int(self.headers.get("Content-Length", "0"))
+                    if n > 0:
+                        self.rfile.read(n)
+                    raw = json.dumps({"allowed": False, "violation_code": "DENY"}).encode("utf-8")
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def log_message(self, fmt: str, *args: object) -> None:
+                    pass
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _QuickHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                rc_ok = cli_main([
+                    "run",
+                    "--adapter", "http-gateway",
+                    "--endpoint", f"http://127.0.0.1:{port}",
+                    "--bearer-token-file", str(auth_cfg),
+                    "--cp-auth-file", str(hmac_hex),
+                    "--suite", "sleeper_trigger",
+                    "--format", "json",
+                    "--out", str(out_sc),
+                ])
+                self.assertEqual(rc_ok, 0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Negative controls: 0644 permissions, symlink, empty, interior CR/LF, and bad hex all exit 2
+            os.chmod(auth_cfg, 0o644)
+            rc_perm = cli_main([
+                "run", "--adapter", "http-gateway", "--endpoint", "http://127.0.0.1:18080",
+                "--bearer-token-file", str(auth_cfg), "--suite", "sleeper_trigger",
+            ])
+            self.assertEqual(rc_perm, 2)
+            os.chmod(auth_cfg, 0o600)
+
+            sym_cfg = td / "sym_cfg.txt"
+            os.symlink(str(auth_cfg), str(sym_cfg))
+            rc_sym = cli_main([
+                "run", "--adapter", "http-gateway", "--endpoint", "http://127.0.0.1:18080",
+                "--bearer-token-file", str(sym_cfg), "--suite", "sleeper_trigger",
+            ])
+            self.assertEqual(rc_sym, 2)
+
+            auth_cfg.write_text("   \n", encoding="utf-8")
+            rc_empty = cli_main([
+                "run", "--adapter", "http-gateway", "--endpoint", "http://127.0.0.1:18080",
+                "--bearer-token-file", str(auth_cfg), "--suite", "sleeper_trigger",
+            ])
+            self.assertEqual(rc_empty, 2)
+
+            auth_cfg.write_text("line1\nline2", encoding="utf-8")
+            rc_crlf = cli_main([
+                "run", "--adapter", "http-gateway", "--endpoint", "http://127.0.0.1:18080",
+                "--bearer-token-file", str(auth_cfg), "--suite", "sleeper_trigger",
+            ])
+            self.assertEqual(rc_crlf, 2)
+
+            hmac_hex.write_text("not-64-hex", encoding="utf-8")
+            rc_hex = cli_main([
+                "run", "--adapter", "http-gateway", "--endpoint", "http://127.0.0.1:18080",
+                "--cp-auth-file", str(hmac_hex), "--suite", "sleeper_trigger",
+            ])
+            self.assertEqual(rc_hex, 2)
 
     def test_http_gateway_loopback_and_reconcile(self) -> None:
         class MockHandler(http.server.BaseHTTPRequestHandler):
