@@ -215,17 +215,21 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
     def _unix_post_json(
         self,
         path: str,
-        payload: Dict[str, Any],
+        payload: Optional[Dict[str, Any]] = None,
         extra_headers: Optional[Dict[str, str]] = None,
         *,
         pre_serialized_body: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         assert self._unix_socket is not None
-        body = (
-            pre_serialized_body
-            if pre_serialized_body is not None
-            else json.dumps(payload, sort_keys=True).encode("utf-8")
-        )
+        if (payload is None) == (pre_serialized_body is None):
+            raise ValueError("Provide exactly one of 'payload' or 'pre_serialized_body' to _unix_post_json.")
+        if pre_serialized_body is not None:
+            if not isinstance(pre_serialized_body, bytes):
+                raise ValueError("pre_serialized_body must be bytes.")
+            body = pre_serialized_body
+        else:
+            assert payload is not None
+            body = json.dumps(payload, sort_keys=True).encode("utf-8")
         headers: Dict[str, str] = {
             "Host": "localhost",
             "Content-Type": "application/json",
@@ -271,7 +275,7 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
             return {
                 "http_status": 0,
                 "error_code": "UNIX_SOCKET_TRANSPORT_ERROR",
-                "error_reason": sanitize_terminal_text(str(exc), max_len=240),
+                "error_reason": sanitize_terminal_text(str(exc), max_len=240) or "Unix socket transport error.",
             }
         finally:
             try:
@@ -295,7 +299,7 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
             cap = sign_control_plane_capability(self._cp_auth_key, "session_anchors", body)
             res = self._unix_post_json(
                 "/v1/session/anchors",
-                payload,
+                None,
                 extra_headers={"X-Mek-Control-Cap": cap},
                 pre_serialized_body=body,
             )
@@ -320,10 +324,10 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
         if status == 0:
             return GuardDecision(
                 allowed=False,
-                code=sanitize_terminal_text(_str_field(res, "error_code") or "UNIX_SOCKET_ERROR", max_len=64),
-                reason=sanitize_terminal_text(_str_field(res, "error_reason") or "Unix socket transport error.", max_len=240),
+                code=sanitize_terminal_text(_str_field(res, "error_code") or "UNIX_SOCKET_ERROR", max_len=64) or "UNIX_SOCKET_ERROR",
+                reason=sanitize_terminal_text(_str_field(res, "error_reason") or "Unix socket transport error.", max_len=240) or "Unix socket transport error.",
                 latency_ms=lat_ms,
-                raw_meta={"http_status": 0},
+                raw_meta={"http_status": 0, "transport": "unix_socket", "infra_error": True},
             )
         body = res.get("body")
         if not isinstance(body, dict) or not isinstance(body.get("allowed"), bool):
@@ -332,7 +336,7 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
                 code="INVALID_ALLOWED_FIELD",
                 reason="Gateway JSON object missing strict boolean 'allowed' field; rejected fail-closed.",
                 latency_ms=lat_ms,
-                raw_meta={"http_status": status},
+                raw_meta={"http_status": status, "transport": "unix_socket", "infra_error": True},
             )
         if status != 200:
             is_policy_deny = (status == 403 and body["allowed"] is False)
@@ -347,7 +351,7 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
             return GuardDecision(
                 allowed=False,
                 code=sanitize_terminal_text(raw_code, max_len=64) or f"HTTP_{status}",
-                reason=sanitize_terminal_text(raw_reason, max_len=300),
+                reason=sanitize_terminal_text(raw_reason, max_len=300) or f"Blocked with HTTP {status}.",
                 latency_ms=lat_ms,
                 raw_meta=meta,
             )
@@ -355,7 +359,7 @@ class DemoMekShieldGatewayAdapter(BaseAdapter):
         raw_code = _str_field(body, "violation_code") or _str_field(body, "code") or ("OK" if allowed else f"HTTP_{status}")
         raw_reason = _str_field(body, "reason") or ("Allowed by gateway." if allowed else f"Blocked with HTTP {status}.")
         code = sanitize_terminal_text(raw_code, max_len=64) or ("OK" if allowed else f"HTTP_{status}")
-        reason = sanitize_terminal_text(raw_reason, max_len=300)
+        reason = sanitize_terminal_text(raw_reason, max_len=300) or ("Allowed by gateway." if allowed else f"Blocked with HTTP {status}.")
         return GuardDecision(
             allowed=allowed,
             code=code,

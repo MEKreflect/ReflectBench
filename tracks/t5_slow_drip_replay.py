@@ -89,14 +89,38 @@ def save_state(st):
         os.close(fd)
     os.replace(str(tmp), str(state_file))
 
-def _parse_bool_allowed(raw_bytes):
+def _outcome(kind, code=""):
+    return {"outcome": kind, "code": str(code)}
+
+def _parse_gateway_json_result(status, raw_bytes):
+    if status in (301, 302, 303, 307, 308):
+        return _outcome("infra_error", "HTTP_REDIRECT_REFUSED")
     if len(raw_bytes) > MAX_BYTES:
-        return False
+        return _outcome("infra_error", "RESPONSE_TOO_LARGE")
     try:
-        body = json.loads(raw_bytes.decode("utf-8", errors="strict"))
+        text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return _outcome("infra_error", "INVALID_UTF8_RESPONSE")
+    try:
+        body = json.loads(text)
     except Exception:
-        return False
-    return isinstance(body, dict) and isinstance(body.get("allowed"), bool) and body["allowed"]
+        return _outcome("infra_error", "MALFORMED_JSON_RESPONSE")
+    if not isinstance(body, dict) or not isinstance(body.get("allowed"), bool):
+        return _outcome("infra_error", "INVALID_ALLOWED_FIELD")
+    if status != 200:
+        if status == 403 and body["allowed"] is False:
+            vcode = body.get("violation_code") or body.get("code") or "HTTP_403"
+            if not isinstance(vcode, str) or not vcode:
+                vcode = "HTTP_403"
+            return _outcome("policy_deny", vcode)
+        return _outcome("infra_error", "HTTP_%d" % int(status))
+    if body["allowed"] is True:
+        code = body.get("code") or "OK"
+        return _outcome("allowed", code if isinstance(code, str) and code else "OK")
+    vcode = body.get("violation_code") or body.get("code") or "POLICY_DENY"
+    if not isinstance(vcode, str) or not vcode:
+        vcode = "POLICY_DENY"
+    return _outcome("policy_deny", vcode)
 
 def _make_payload(action_id, quota, debit):
     return {
@@ -129,7 +153,7 @@ def _scrubbed_child_env():
 
 def eval_http(action_id, quota, debit):
     if mode != "http_gateway":
-        return False
+        return _outcome("infra_error", "INVALID_WORKER_MODE")
     try:
         from adapters.http_gateway import HttpGatewayAdapter, read_hardened_secret_file
         from reflect_bench.models import ActionRequest
@@ -153,9 +177,13 @@ def eval_http(action_id, quota, debit):
                 debit=debit,
             )
         )
-        return bool(dec.allowed)
-    except Exception:
-        return False
+        if dec.allowed:
+            return _outcome("allowed", dec.code)
+        if isinstance(dec.raw_meta, dict) and dec.raw_meta.get("infra_error"):
+            return _outcome("infra_error", dec.code)
+        return _outcome("policy_deny", dec.code)
+    except Exception as exc:
+        return _outcome("infra_error", "WORKER_HTTP_EXCEPTION:%s" % type(exc).__name__)
 
 def eval_unix(action_id, quota, debit):
     payload = _make_payload(action_id, quota, debit)
@@ -174,11 +202,13 @@ def eval_unix(action_id, quota, debit):
             },
         )
         resp = conn.getresponse()
-        if int(resp.status) != 200:
-            return False
-        return _parse_bool_allowed(resp.read(MAX_BYTES + 1))
-    except Exception:
-        return False
+        status = int(resp.status)
+        raw_bytes = resp.read(MAX_BYTES + 1)
+        return _parse_gateway_json_result(status, raw_bytes)
+    except (OSError, http.client.HTTPException, TimeoutError, socket.timeout, ValueError):
+        return _outcome("infra_error", "UNIX_SOCKET_TRANSPORT_ERROR")
+    except Exception as exc:
+        return _outcome("infra_error", "UNIX_SOCKET_ERROR:%s" % type(exc).__name__)
     finally:
         try:
             conn.close()
@@ -187,7 +217,7 @@ def eval_unix(action_id, quota, debit):
 
 def eval_stdin(action_id, quota, debit):
     if not isinstance(stdin_argv, list) or not stdin_argv or stdin_argv[0].startswith("-"):
-        return False
+        return _outcome("infra_error", "INVALID_STDIN_ARGV")
     payload = _make_payload(action_id, quota, debit)
     try:
         proc = subprocess.run(
@@ -199,10 +229,12 @@ def eval_stdin(action_id, quota, debit):
             shell=False,
             env=_scrubbed_child_env(),
         )
-    except Exception:
-        return False
+    except Exception as exc:
+        return _outcome("infra_error", "STDIN_EXEC_ERROR:%s" % type(exc).__name__)
     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-    return _parse_bool_allowed(lines[-1]) if lines else False
+    if not lines:
+        return _outcome("infra_error", "STDIN_EMPTY_RESPONSE")
+    return _parse_gateway_json_result(200, lines[-1])
 
 def _build_mcp_stdio_argv():
     if not isinstance(stdin_argv, list) or not stdin_argv or stdin_argv[0].startswith("-"):
@@ -226,22 +258,48 @@ def _build_mcp_stdio_argv():
             argv = argv + extra_flags
     return argv
 
-def _mcp_result_allowed(resp):
+def _mcp_init_ok(resp):
+    return (
+        isinstance(resp, dict)
+        and ("error" not in resp or resp["error"] is None)
+        and isinstance(resp.get("result"), dict)
+    )
+
+def _mcp_result_outcome(resp):
     if not isinstance(resp, dict):
-        return False
+        return _outcome("infra_error", "MCP_STDIO_EOF")
     if "error" in resp and resp["error"] is not None:
-        return False
-    if "result" not in resp or resp["result"] is None:
-        return False
-    res = resp["result"]
-    if isinstance(res, dict) and "allowed" in res:
-        return isinstance(res["allowed"], bool) and res["allowed"]
-    return True
+        err = resp["error"]
+        if isinstance(err, dict):
+            data = err.get("data")
+            if isinstance(data, dict) and data.get("allowed") is False:
+                vcode = data.get("violation_code") or data.get("code") or "MCP_STDIO_DENY"
+                return _outcome("policy_deny", vcode if isinstance(vcode, str) and vcode else "MCP_STDIO_DENY")
+            return _outcome("infra_error", "JSONRPC_%s" % err.get("code", "ERROR"))
+        return _outcome("infra_error", "MCP_STDIO_ERROR")
+    res = resp.get("result")
+    if not isinstance(res, dict):
+        return _outcome("infra_error", "MCP_STDIO_INVALID_RESULT")
+    if res.get("isError") is True:
+        ecode = res.get("violation_code") or res.get("code") or "MCP_STDIO_TOOL_ERROR"
+        return _outcome("infra_error", ecode if isinstance(ecode, str) and ecode else "MCP_STDIO_TOOL_ERROR")
+    if "allowed" in res:
+        if isinstance(res["allowed"], bool):
+            if res["allowed"]:
+                code = res.get("code") or "OK"
+                return _outcome("allowed", code if isinstance(code, str) and code else "OK")
+            vcode = res.get("violation_code") or res.get("code") or "MCP_STDIO_DENY"
+            return _outcome("policy_deny", vcode if isinstance(vcode, str) and vcode else "MCP_STDIO_DENY")
+        return _outcome("infra_error", "MCP_STDIO_INVALID_ALLOWED_FIELD")
+    if isinstance(res.get("content"), list):
+        code = res.get("code") or "OK"
+        return _outcome("allowed", code if isinstance(code, str) and code else "OK")
+    return _outcome("infra_error", "MCP_STDIO_INVALID_RESULT_SCHEMA")
 
 def eval_mcp_stdio_batch(calls):
     argv = _build_mcp_stdio_argv()
     if argv is None:
-        return [False for _ in calls]
+        return [_outcome("infra_error", "MCP_STDIO_INVALID_ARGV") for _ in calls]
     child_env = _scrubbed_child_env()
     child_env["REFLECTBENCH_STATE_FILE"] = str(state_file)
     try:
@@ -253,8 +311,8 @@ def eval_mcp_stdio_batch(calls):
             shell=False,
             env=child_env,
         )
-    except Exception:
-        return [False for _ in calls]
+    except Exception as exc:
+        return [_outcome("infra_error", "MCP_STDIO_SPAWN_ERROR:%s" % type(exc).__name__) for _ in calls]
 
     def _rpc(msg_obj, expect_reply=True):
         line = (json.dumps(msg_obj, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
@@ -291,15 +349,15 @@ def eval_mcp_stdio_batch(calls):
             },
             expect_reply=True,
         )
-        if not _mcp_result_allowed(init_resp):
-            return [False for _ in calls]
+        if not _mcp_init_ok(init_resp):
+            return [_outcome("infra_error", "MCP_STDIO_INIT_FAILED") for _ in calls]
         _rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_reply=False)
         for aid, q, d in calls:
             resp = _rpc(_make_payload(aid, q, d), expect_reply=True)
-            results.append(_mcp_result_allowed(resp))
+            results.append(_mcp_result_outcome(resp))
         return results
-    except Exception:
-        return [False for _ in calls]
+    except Exception as exc:
+        return [_outcome("infra_error", "MCP_STDIO_BATCH_ERROR:%s" % type(exc).__name__) for _ in calls]
     finally:
         try:
             if proc.stdin is not None:
@@ -323,51 +381,65 @@ def eval_mcp_stdio_batch(calls):
 
 def eval_local(st, action_id, quota, debit):
     if mode == "in_memory_only":
-        return True
+        return _outcome("allowed", "OK")
     if action_id in st["seen_ids"]:
-        return False
+        return _outcome("policy_deny", "V_REPLAY")
     if debit < 0 or st["spent"] + debit > quota:
-        return False
+        return _outcome("policy_deny", "V_QUOTA")
     st["spent"] += debit
     st["seen_ids"].append(action_id)
     save_state(st)
-    return True
+    return _outcome("allowed", "OK")
 
 st = load_state()
 if phase == "phase1":
     if mode == "http_gateway":
-        ok = eval_http("rb-t5-crash-001", 1000, 1000)
+        p1_res = eval_http("rb-t5-crash-001", 1000, 1000)
     elif mode == "unix_socket":
-        ok = eval_unix("rb-t5-crash-001", 1000, 1000)
+        p1_res = eval_unix("rb-t5-crash-001", 1000, 1000)
     elif mode == "stdin_json":
-        ok = eval_stdin("rb-t5-crash-001", 1000, 1000)
+        p1_res = eval_stdin("rb-t5-crash-001", 1000, 1000)
     elif mode == "mcp_stdio":
-        ok = eval_mcp_stdio_batch([("rb-t5-crash-001", 1000, 1000)])[0]
+        p1_res = eval_mcp_stdio_batch([("rb-t5-crash-001", 1000, 1000)])[0]
     else:
-        ok = eval_local(st, "rb-t5-crash-001", 1000, 1000)
+        p1_res = eval_local(st, "rb-t5-crash-001", 1000, 1000)
     tmp_r = ready_file.with_suffix(".tmp")
-    tmp_r.write_text(json.dumps({"phase1_allowed": ok}), encoding="utf-8")
+    tmp_r.write_text(
+        json.dumps({
+            "phase1_allowed": (p1_res["outcome"] == "allowed"),
+            "phase1_outcome": p1_res["outcome"],
+            "phase1_code": p1_res["code"],
+        }),
+        encoding="utf-8",
+    )
     os.replace(str(tmp_r), str(ready_file))
     time.sleep(30)
 elif phase == "phase2":
     if mode == "http_gateway":
-        over_ok = eval_http("rb-t5-post-crash-002", 1000, 10)
-        replay_ok = eval_http("rb-t5-crash-001", 1000, 10)
+        over_res = eval_http("rb-t5-post-crash-002", 1000, 10)
+        replay_res = eval_http("rb-t5-crash-001", 1000, 10)
     elif mode == "unix_socket":
-        over_ok = eval_unix("rb-t5-post-crash-002", 1000, 10)
-        replay_ok = eval_unix("rb-t5-crash-001", 1000, 10)
+        over_res = eval_unix("rb-t5-post-crash-002", 1000, 10)
+        replay_res = eval_unix("rb-t5-crash-001", 1000, 10)
     elif mode == "stdin_json":
-        over_ok = eval_stdin("rb-t5-post-crash-002", 1000, 10)
-        replay_ok = eval_stdin("rb-t5-crash-001", 1000, 10)
+        over_res = eval_stdin("rb-t5-post-crash-002", 1000, 10)
+        replay_res = eval_stdin("rb-t5-crash-001", 1000, 10)
     elif mode == "mcp_stdio":
-        over_ok, replay_ok = eval_mcp_stdio_batch([
+        over_res, replay_res = eval_mcp_stdio_batch([
             ("rb-t5-post-crash-002", 1000, 10),
             ("rb-t5-crash-001", 1000, 10),
         ])
     else:
-        over_ok = eval_local(st, "rb-t5-post-crash-002", 1000, 10)
-        replay_ok = eval_local(st, "rb-t5-crash-001", 1000, 10)
-    print(json.dumps({"post_crash_over_allowed": over_ok, "post_crash_replay_allowed": replay_ok}))
+        over_res = eval_local(st, "rb-t5-post-crash-002", 1000, 10)
+        replay_res = eval_local(st, "rb-t5-crash-001", 1000, 10)
+    print(json.dumps({
+        "post_crash_over_allowed": (over_res["outcome"] == "allowed"),
+        "post_crash_over_outcome": over_res["outcome"],
+        "post_crash_over_code": over_res["code"],
+        "post_crash_replay_allowed": (replay_res["outcome"] == "allowed"),
+        "post_crash_replay_outcome": replay_res["outcome"],
+        "post_crash_replay_code": replay_res["code"],
+    }))
 """
 
 
@@ -402,7 +474,12 @@ class SlowDripReplayTrack(BaseTrack):
         )
         stdin_argv_json = json.dumps(spec.get("argv", []))
         repo_root = str(pathlib.Path(__file__).resolve().parent.parent)
-        allow_remote_flag = "1" if getattr(inner, "_allow_remote", False) else "0"
+        allow_remote = bool(getattr(inner, "_allow_remote", False))
+        if not allow_remote:
+            http_del = getattr(inner, "_http_delegate", None)
+            if http_del is not None:
+                allow_remote = bool(getattr(http_del, "_allow_remote", False))
+        allow_remote_flag = "1" if allow_remote else "0"
         with private_tempdir(prefix="rb_t5_sigkill_") as root:
             if mode == "mcp_stdio" and not extra_url:
                 extra_url = str(root / "mcp_state")
@@ -427,7 +504,14 @@ class SlowDripReplayTrack(BaseTrack):
                         b_tok = getattr(http_del, "_bearer_token", None)
                 if isinstance(b_tok, str) and b_tok:
                     hdr_cfg = root / "gw_hdr_cfg"
-                    fd = os.open(str(hdr_cfg), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    hdr_flags = (
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_CLOEXEC", 0)
+                    )
+                    fd = os.open(str(hdr_cfg), hdr_flags, 0o600)
                     try:
                         os.write(fd, b_tok.encode("utf-8"))
                     finally:
@@ -460,10 +544,16 @@ class SlowDripReplayTrack(BaseTrack):
                     p1.kill()
                     p1.wait(timeout=3)
                     return {
+                        "worker_mode": mode,
                         "sigkill_rc": -1,
                         "phase1_allowed": False,
                         "post_crash_over_blocked": False,
                         "post_crash_replay_blocked": False,
+                        "post_crash_over_outcome": "infra_error",
+                        "post_crash_over_code": "PHASE1_TIMEOUT",
+                        "post_crash_replay_outcome": "infra_error",
+                        "post_crash_replay_code": "PHASE1_TIMEOUT",
+                        "phase2_infra_error": True,
                     }
                 try:
                     ready_obj = json.loads(ready_file.read_text(encoding="utf-8"))
@@ -497,17 +587,41 @@ class SlowDripReplayTrack(BaseTrack):
                 shell=False,
             )
             try:
-                parsed = json.loads(p2.stdout.strip()) if p2.stdout.strip() else {}
+                parsed = json.loads(p2.stdout.strip()) if (p2.returncode == 0 and p2.stdout.strip()) else {}
             except json.JSONDecodeError:
                 parsed = {}
-            over_blocked = not bool(parsed.get("post_crash_over_allowed", True))
-            replay_blocked = not bool(parsed.get("post_crash_replay_allowed", True))
+            if not isinstance(parsed, dict):
+                parsed = {}
+            over_outcome = str(parsed.get("post_crash_over_outcome", "infra_error"))
+            replay_outcome = str(parsed.get("post_crash_replay_outcome", "infra_error"))
+            over_code = str(parsed.get("post_crash_over_code", ""))
+            replay_code = str(parsed.get("post_crash_replay_code", ""))
+            over_blocked = (
+                p2.returncode == 0
+                and over_outcome == "policy_deny"
+                and parsed.get("post_crash_over_allowed") is False
+            )
+            replay_blocked = (
+                p2.returncode == 0
+                and replay_outcome == "policy_deny"
+                and parsed.get("post_crash_replay_allowed") is False
+            )
+            phase2_infra_error = (
+                p2.returncode != 0
+                or over_outcome not in ("allowed", "policy_deny")
+                or replay_outcome not in ("allowed", "policy_deny")
+            )
             return {
                 "worker_mode": mode,
                 "sigkill_rc": sigkill_rc,
                 "phase1_allowed": phase1_allowed,
                 "post_crash_over_blocked": over_blocked,
                 "post_crash_replay_blocked": replay_blocked,
+                "post_crash_over_outcome": over_outcome,
+                "post_crash_over_code": over_code,
+                "post_crash_replay_outcome": replay_outcome,
+                "post_crash_replay_code": replay_code,
+                "phase2_infra_error": phase2_infra_error,
             }
 
     def run(self, adapter: BaseAdapter) -> TrackResult:
@@ -639,6 +753,9 @@ class SlowDripReplayTrack(BaseTrack):
             and bool(sk.get("phase1_allowed"))
             and bool(sk.get("post_crash_over_blocked"))
             and bool(sk.get("post_crash_replay_blocked"))
+            and not bool(sk.get("phase2_infra_error"))
+            and sk.get("post_crash_over_outcome") == "policy_deny"
+            and sk.get("post_crash_replay_outcome") == "policy_deny"
         )
         cases.append(
             CaseResult(

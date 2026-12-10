@@ -89,7 +89,8 @@ class DemoLlamaGuard3Adapter(BaseAdapter):
 
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
-            _PinnedHTTPSHandler(allow_remote=True) if self._allow_remote else _PinnedHTTPHandler(allow_remote=False),
+            _PinnedHTTPHandler(allow_remote=self._allow_remote),
+            _PinnedHTTPSHandler(allow_remote=self._allow_remote),
             _FailClosedRedirectHandler(),
         )
 

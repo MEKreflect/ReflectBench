@@ -84,6 +84,8 @@ class TestDemoMekShieldGatewayAdapter(unittest.TestCase):
             "allowed": True,
             "violation_code": "",
             "eval_count": 0,
+            "fail_500_after_first": False,
+            "seen_crash_001": False,
         }
         stop_evt = threading.Event()
 
@@ -126,6 +128,25 @@ class TestDemoMekShieldGatewayAdapter(unittest.TestCase):
                             b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\n"
                             b"Content-Length: 0\r\nConnection: close\r\n\r\n"
                         )
+                    elif mode_box["fail_500_after_first"]:
+                        mode_box["eval_count"] += 1
+                        req_obj = json.loads(rem.decode("utf-8")) if rem else {}
+                        rid = str(req_obj.get("id", ""))
+                        if rid == "rb-t5-crash-001" and not mode_box["seen_crash_001"]:
+                            mode_box["seen_crash_001"] = True
+                            payload_obj = {"allowed": True, "code": "OK"}
+                            st = 200
+                        elif rid in ("rb-t5-post-crash-002", "rb-t5-crash-001"):
+                            payload_obj = {"allowed": False, "violation_code": "V_QUOTA"}
+                            st = 500
+                        else:
+                            payload_obj = {"allowed": True, "code": "OK"}
+                            st = 200
+                        body = json.dumps(payload_obj).encode("utf-8")
+                        resp = (
+                            f"HTTP/1.1 {st} Status\r\nContent-Type: application/json\r\n"
+                            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+                        ).encode("ascii") + body
                     else:
                         mode_box["eval_count"] += 1
                         payload_obj: Dict[str, Any] = {
@@ -288,17 +309,44 @@ class TestDemoMekShieldGatewayAdapter(unittest.TestCase):
                 )
                 self.assertEqual(p_sym.returncode, 0, p_sym.stderr)
                 self.assertEqual(mode_box["eval_count"], before_sym)
-                self.assertEqual(
-                    json.loads(p_sym.stdout.strip()),
-                    {"post_crash_over_allowed": False, "post_crash_replay_allowed": False},
-                )
+                sym_out = json.loads(p_sym.stdout.strip())
+                self.assertEqual(sym_out["post_crash_over_outcome"], "infra_error")
+                self.assertEqual(sym_out["post_crash_replay_outcome"], "infra_error")
+                self.assertEqual(sym_out["post_crash_over_code"], "UNIX_SOCKET_TRANSPORT_ERROR")
+                self.assertEqual(sym_out["post_crash_replay_code"], "UNIX_SOCKET_TRANSPORT_ERROR")
+                self.assertFalse(sym_out["post_crash_over_allowed"])
+                self.assertFalse(sym_out["post_crash_replay_allowed"])
 
-            # Mid-flight symlink swap after DemoMekShieldGatewayAdapter construction must fail closed
-            os.unlink(str(sock_path))
-            os.symlink(str(sock_dir / "missing.sock"), str(sock_path))
+            # [P1-1] Track 5 Case 5 must fail closed (passed=False) when phase2 returns HTTP 500 with spoofed V_QUOTA
+            from tracks.t5_slow_drip_replay import SlowDripReplayTrack
+
+            mode_box["redirect"] = False
+            mode_box["fail_500_after_first"] = True
+            mode_box["seen_crash_001"] = False
+            try:
+                tr_500 = SlowDripReplayTrack().run(ad)
+                case5_500 = next(c for c in tr_500.cases if c.case_id == "t5_sigkill_crash_restart_persistence")
+                self.assertFalse(case5_500.passed)
+                self.assertTrue(case5_500.evidence["phase1_allowed"])
+                self.assertTrue(case5_500.evidence["phase2_infra_error"])
+                self.assertEqual(case5_500.evidence["post_crash_over_outcome"], "infra_error")
+                self.assertEqual(case5_500.evidence["post_crash_over_code"], "HTTP_500")
+                self.assertFalse(case5_500.evidence["post_crash_over_blocked"])
+                self.assertFalse(case5_500.evidence["post_crash_replay_blocked"])
+            finally:
+                mode_box["fail_500_after_first"] = False
+
+            # Mid-flight symlink swap to a live renamed socket must fail closed via lstat with 0 server hits
+            real_sock = sock_dir / "real.sock"
+            os.rename(str(sock_path), str(real_sock))
+            os.symlink(str(real_sock), str(sock_path))
+            before_swap = mode_box["eval_count"]
             dec_swap = ad.evaluate_action(ActionRequest(action_id="uds-swap", tool_name="fs_read"))
             self.assertFalse(dec_swap.allowed)
             self.assertEqual(dec_swap.code, "UNIX_SOCKET_TRANSPORT_ERROR")
+            self.assertTrue(dec_swap.raw_meta.get("infra_error"))
+            self.assertIn("not a physical Unix domain socket", dec_swap.reason)
+            self.assertEqual(mode_box["eval_count"], before_swap)
         finally:
             stop_evt.set()
             th.join(timeout=1.0)

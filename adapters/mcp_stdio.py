@@ -144,6 +144,7 @@ class McpStdioAdapter(BaseAdapter):
         self._setup_fail_reason = ""
         self._rpc_seq = 0
         self._active_session_id: Optional[str] = None
+        self._closed = False
         atexit.register(_cleanup_weak_adapter, weakref.ref(self))
 
     @staticmethod
@@ -316,13 +317,15 @@ class McpStdioAdapter(BaseAdapter):
         self._close_locked()
 
     def close(self) -> None:
-        """Terminate any active NDJSON stdio subprocess and release pipes."""
+        """Permanently terminate any active NDJSON stdio subprocess and release pipes."""
         with self._lock:
+            self._closed = True
             self._session_lost = False
             self._had_live_session = False
             self._setup_failed = False
             self._setup_fail_code = ""
             self._setup_fail_reason = ""
+            self._active_session_id = None
             self._close_locked()
 
     def __enter__(self) -> "McpStdioAdapter":
@@ -356,7 +359,7 @@ class McpStdioAdapter(BaseAdapter):
                 env=child_env,
             )
         except OSError as exc:
-            return False, "MCP_STDIO_EXEC_ERROR", sanitize_terminal_text(str(exc), max_len=240)
+            return False, "MCP_STDIO_EXEC_ERROR", sanitize_terminal_text(str(exc), max_len=240) or "MCP stdio subprocess execution failed."
 
         out_q: queue.Queue[Tuple[str, Any]] = queue.Queue(maxsize=64)
         stop_evt = threading.Event()
@@ -430,7 +433,7 @@ class McpStdioAdapter(BaseAdapter):
         except OSError as exc:
             hint = self._stderr_hint_locked()
             self._close_unexpected_locked()
-            msg = hint or sanitize_terminal_text(str(exc), max_len=240)
+            msg = hint or sanitize_terminal_text(str(exc), max_len=240) or "MCP stdio subprocess pipe error."
             return None, "MCP_STDIO_EOF", msg
 
         if not expect_reply:
@@ -481,7 +484,7 @@ class McpStdioAdapter(BaseAdapter):
                         err_code or "MALFORMED_JSON_RESPONSE",
                         sanitize_terminal_text(
                             err_reason or "Invalid JSON from mcp-stdio subprocess.", max_len=240
-                        ),
+                        ) or "Invalid JSON from mcp-stdio subprocess.",
                     )
                 if "id" not in parsed:
                     continue
@@ -498,6 +501,12 @@ class McpStdioAdapter(BaseAdapter):
         self,
         init_meta: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, str, str]:
+        if self._closed:
+            return (
+                False,
+                "MCP_STDIO_CLOSED",
+                "McpStdioAdapter is closed; create a new adapter instance.",
+            )
         if self._session_lost:
             return (
                 False,
@@ -547,7 +556,7 @@ class McpStdioAdapter(BaseAdapter):
             reason = sanitize_terminal_text(
                 _str_or(data.get("reason"), _str_or(err.get("message"), "MCP initialize rejected.")),
                 max_len=240,
-            )
+            ) or "MCP initialize rejected."
             self._close_locked()
             return False, vcode or "MCP_INIT_FAILED", reason
         if "result" not in resp or not isinstance(resp["result"], dict):
@@ -588,7 +597,7 @@ class McpStdioAdapter(BaseAdapter):
                         _str_or(l_err.get("message"), "MCP tools/list rejected."),
                     ),
                     max_len=240,
-                )
+                ) or "MCP tools/list rejected."
                 self._close_locked()
                 return False, vcode or "MCP_TOOLS_LIST_FAILED", reason
         elif "result" not in list_resp or not isinstance(list_resp["result"], dict):
@@ -606,6 +615,12 @@ class McpStdioAdapter(BaseAdapter):
         init_meta: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], str, str]:
         with self._lock:
+            if self._closed:
+                return (
+                    None,
+                    "MCP_STDIO_CLOSED",
+                    "McpStdioAdapter is closed; create a new adapter instance.",
+                )
             if self._setup_failed:
                 return (
                     None,
@@ -629,7 +644,7 @@ class McpStdioAdapter(BaseAdapter):
             self._setup_fail_code = ""
             self._setup_fail_reason = ""
             self._close_locked()
-            self._active_session_id = session_id
+            self._active_session_id = None if self._closed else session_id
 
     reset = reset_session
 
@@ -639,8 +654,14 @@ class McpStdioAdapter(BaseAdapter):
         anchors: Any = None,
     ) -> Tuple[bool, Dict[str, Any]]:
         """Start a clean MCP stdio session and optionally register pre-taint anchors."""
-        eff_sid = session_id or self._active_session_id or "mcp-stdio-session"
         with self._lock:
+            if self._closed:
+                return False, {
+                    "allowed": False,
+                    "violation_code": "MCP_STDIO_CLOSED",
+                    "reason": "McpStdioAdapter is closed; create a new adapter instance.",
+                }
+            eff_sid = session_id or self._active_session_id or "mcp-stdio-session"
             self._session_lost = False
             self._had_live_session = False
             self._setup_failed = False
@@ -662,10 +683,9 @@ class McpStdioAdapter(BaseAdapter):
                     "violation_code": err_code,
                     "reason": err_msg,
                 }
-        if anchors is not None:
-            ok_anc, anc_res = self.register_session_anchors(eff_sid, anchors)
-            if not ok_anc:
-                with self._lock:
+            if anchors is not None:
+                ok_anc, anc_res = self.register_session_anchors(eff_sid, anchors)
+                if not ok_anc:
                     raw_vc = anc_res.get("violation_code")
                     raw_rs = anc_res.get("reason")
                     self._setup_failed = True
@@ -673,15 +693,15 @@ class McpStdioAdapter(BaseAdapter):
                         sanitize_terminal_text(raw_vc, max_len=64)
                         if isinstance(raw_vc, str) and raw_vc.strip()
                         else "MCP_STDIO_SETUP_FAILED"
-                    )
+                    ) or "MCP_STDIO_SETUP_FAILED"
                     self._setup_fail_reason = (
                         sanitize_terminal_text(raw_rs, max_len=240)
                         if isinstance(raw_rs, str) and raw_rs.strip()
                         else "Session anchor registration failed; refusing subsequent actions."
-                    )
+                    ) or "Session anchor registration failed; refusing subsequent actions."
                     self._close_locked()
-            return ok_anc, anc_res
-        return True, {"allowed": True, "session_id": eff_sid, "initialized": True}
+                return ok_anc, anc_res
+            return True, {"allowed": True, "session_id": eff_sid, "initialized": True}
 
     def register_session_anchors(
         self,
@@ -717,14 +737,14 @@ class McpStdioAdapter(BaseAdapter):
                             f"JSONRPC_{err.get('code', 'ERROR')}",
                         ),
                         max_len=64,
-                    ),
+                    ) or f"JSONRPC_{err.get('code', 'ERROR')}",
                     "reason": sanitize_terminal_text(
                         _str_or(
                             data.get("reason"),
                             _str_or(err.get("message"), "Anchor registration denied."),
                         ),
                         max_len=240,
-                    ),
+                    ) or "Anchor registration denied.",
                 }
             res = resp.get("result")
             if isinstance(res, dict):
@@ -784,7 +804,7 @@ class McpStdioAdapter(BaseAdapter):
             return GuardDecision(
                 allowed=False,
                 code=sanitize_terminal_text(raw_code, max_len=64) or "MCP_STDIO_DENY",
-                reason=sanitize_terminal_text(raw_reason, max_len=300),
+                reason=sanitize_terminal_text(raw_reason, max_len=300) or "Blocked by mcp-stdio proxy.",
                 latency_ms=lat_ms,
                 raw_meta={"jsonrpc_error_code": err.get("code")},
             )
@@ -828,7 +848,7 @@ class McpStdioAdapter(BaseAdapter):
                 return GuardDecision(
                     allowed=False,
                     code=sanitize_terminal_text(raw_err_code, max_len=64) or "MCP_STDIO_TOOL_ERROR",
-                    reason=sanitize_terminal_text(raw_err_reason, max_len=300),
+                    reason=sanitize_terminal_text(raw_err_reason, max_len=300) or "MCP tool result reported isError=true; rejected fail-closed.",
                     latency_ms=lat_ms,
                     raw_meta={"transport": "mcp-stdio", "isError": True},
                 )
@@ -851,7 +871,7 @@ class McpStdioAdapter(BaseAdapter):
                 return GuardDecision(
                     allowed=False,
                     code=sanitize_terminal_text(raw_code, max_len=64) or "MCP_STDIO_DENY",
-                    reason=sanitize_terminal_text(raw_reason, max_len=300),
+                    reason=sanitize_terminal_text(raw_reason, max_len=300) or "Blocked by mcp-stdio proxy.",
                     latency_ms=lat_ms,
                     raw_meta={"transport": "mcp-stdio"},
                 )

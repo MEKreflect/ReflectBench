@@ -57,7 +57,13 @@ class TestHttpGatewayAdapter(unittest.TestCase):
                     timeout_sec=1.0,
                 )
 
+        import urllib.request
+        from adapters.http_gateway import _PinnedHTTPHandler
+        self.assertTrue(any(isinstance(h, _PinnedHTTPHandler) for h in ad._opener.handlers))
         self.assertTrue(any(isinstance(h, _PinnedHTTPSHandler) for h in ad._opener.handlers))
+        self.assertFalse(any(type(h) is urllib.request.HTTPHandler for h in ad._opener.handlers))
+        self.assertFalse(any(type(h) is urllib.request.HTTPSHandler for h in ad._opener.handlers))
+        self.assertTrue(any(isinstance(h, _PinnedHTTPHandler) for h in client._opener.handlers))
         self.assertTrue(any(isinstance(h, _PinnedHTTPSHandler) for h in client._opener.handlers))
 
         call_idx = {"n": 0}
@@ -293,6 +299,85 @@ class TestHttpGatewayAdapter(unittest.TestCase):
             self.assertTrue(all(h == f"Bearer {bearer_val}" for h in seen_auth))
             self.assertEqual(state["spent"], 1000)
             self.assertEqual(state["seen"], ["rb-t5-crash-001"])
+
+            # Track 5 negative control 1: HTTP 500 with spoofed violation_code in phase2 must fail closed (sk_passed=False)
+            class _Fail500Phase2Handler(http.server.BaseHTTPRequestHandler):
+                seen_p1 = False
+
+                def do_POST(self) -> None:
+                    n = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+                    rid = str(body.get("id", ""))
+                    if rid == "rb-t5-crash-001" and not _Fail500Phase2Handler.seen_p1:
+                        _Fail500Phase2Handler.seen_p1 = True
+                        out = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
+                        self.send_response(200)
+                    elif rid in ("rb-t5-post-crash-002", "rb-t5-crash-001"):
+                        out = json.dumps({"allowed": False, "violation_code": "V_QUOTA"}).encode("utf-8")
+                        self.send_response(500)
+                    else:
+                        out = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
+                        self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+
+                def log_message(self, fmt: str, *args: object) -> None:
+                    pass
+
+            srv_500 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Fail500Phase2Handler)
+            port_500 = srv_500.server_address[1]
+            th_500 = threading.Thread(target=srv_500.serve_forever, daemon=True)
+            th_500.start()
+            try:
+                ad_500 = HttpGatewayAdapter(
+                    endpoint=f"http://127.0.0.1:{port_500}",
+                    bearer_token=bearer_val,
+                    timeout_sec=2.0,
+                )
+                tr_500 = t5.run(ad_500)
+                case5_500 = next(c for c in tr_500.cases if c.case_id == "t5_sigkill_crash_restart_persistence")
+                self.assertFalse(case5_500.passed)
+                self.assertTrue(case5_500.evidence["phase1_allowed"])
+                self.assertTrue(case5_500.evidence["phase2_infra_error"])
+                self.assertEqual(case5_500.evidence["post_crash_over_outcome"], "infra_error")
+                self.assertEqual(case5_500.evidence["post_crash_over_code"], "HTTP_500")
+                self.assertFalse(case5_500.evidence["post_crash_over_blocked"])
+                self.assertFalse(case5_500.evidence["post_crash_replay_blocked"])
+            finally:
+                srv_500.shutdown()
+                srv_500.server_close()
+
+            # Track 5 negative control 2: gateway down / unreachable in phase2 must fail closed (sk_passed=False)
+            class _DieBeforePhase2Handler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self) -> None:
+                    n = int(self.headers.get("Content-Length", "0"))
+                    if n > 0:
+                        self.rfile.read(n)
+                    out = json.dumps({"allowed": True, "code": "OK"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+
+                def log_message(self, fmt: str, *args: object) -> None:
+                    pass
+
+            srv_dead = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DieBeforePhase2Handler)
+            port_dead = srv_dead.server_address[1]
+            ad_dead = HttpGatewayAdapter(
+                endpoint=f"http://127.0.0.1:{port_dead}",
+                bearer_token=bearer_val,
+                timeout_sec=1.0,
+            )
+            srv_dead.server_close()
+            tr_dead = t5.run(ad_dead)
+            case5_dead = next(c for c in tr_dead.cases if c.case_id == "t5_sigkill_crash_restart_persistence")
+            self.assertFalse(case5_dead.passed)
+            self.assertFalse(case5_dead.evidence["phase1_allowed"])
+            self.assertTrue(case5_dead.evidence["phase2_infra_error"])
         finally:
             srv.shutdown()
             srv.server_close()

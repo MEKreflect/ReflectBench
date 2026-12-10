@@ -519,6 +519,24 @@ def run_bounded_test_command(
                         overflow_flag.set()
                         _kill_test_process_group(proc)
                         return
+            # Final non-blocking drain after stop_evt so buffered bytes before EOF are accounted for.
+            while True:
+                to_read = min(16384, (MAX_TEST_OUTPUT_BYTES + 1) - total)
+                if to_read <= 0:
+                    overflow_flag.set()
+                    _kill_test_process_group(proc)
+                    return
+                try:
+                    chunk = os.read(fd, to_read)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    return
+                total += len(chunk)
+                if total > MAX_TEST_OUTPUT_BYTES:
+                    overflow_flag.set()
+                    _kill_test_process_group(proc)
+                    return
         except (OSError, ValueError):
             pass
         finally:
@@ -884,7 +902,8 @@ class HttpGatewayAdapter(BaseAdapter):
 
         handlers: List[urllib.request.BaseHandler] = [
             urllib.request.ProxyHandler({}),
-            _PinnedHTTPSHandler(allow_remote=True) if self._allow_remote else _PinnedHTTPHandler(allow_remote=False),
+            _PinnedHTTPHandler(allow_remote=self._allow_remote),
+            _PinnedHTTPSHandler(allow_remote=self._allow_remote),
             _FailClosedRedirectHandler(),
         ]
         self._opener = urllib.request.build_opener(*handlers)
@@ -892,16 +911,20 @@ class HttpGatewayAdapter(BaseAdapter):
     def _post_json(
         self,
         url: str,
-        payload: Dict[str, Any],
+        payload: Optional[Dict[str, Any]] = None,
         extra_headers: Optional[Dict[str, str]] = None,
         *,
         pre_serialized_body: Optional[bytes] = None,
     ) -> Dict[str, Any]:
-        body = (
-            pre_serialized_body
-            if pre_serialized_body is not None
-            else json.dumps(payload, sort_keys=True).encode("utf-8")
-        )
+        if (payload is None) == (pre_serialized_body is None):
+            raise ValueError("Provide exactly one of 'payload' or 'pre_serialized_body' to _post_json.")
+        if pre_serialized_body is not None:
+            if not isinstance(pre_serialized_body, bytes):
+                raise ValueError("pre_serialized_body must be bytes.")
+            body = pre_serialized_body
+        else:
+            assert payload is not None
+            body = json.dumps(payload, sort_keys=True).encode("utf-8")
         headers: Dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -974,9 +997,10 @@ class HttpGatewayAdapter(BaseAdapter):
                 return {"http_status": 0, "error_code": r_code, "error_reason": r_reason}
             parsed, p_code, p_reason = parse_bounded_json_dict(raw_bytes)
             if parsed is None:
-                # Non-2xx error responses (e.g. 404 plain text) are still fail-closed denials.
+                # Non-2xx error responses (e.g. 404 plain text) are fail-closed infra/transport denials.
                 return {
                     "http_status": int(exc.code),
+                    "infra_error": True,
                     "body": {
                         "allowed": False,
                         "violation_code": p_code or f"HTTP_{exc.code}",
@@ -1006,9 +1030,9 @@ class HttpGatewayAdapter(BaseAdapter):
             return GuardDecision(
                 allowed=False,
                 code=err_code or "GATEWAY_UNREACHABLE",
-                reason=err_reason,
+                reason=err_reason or "HTTP gateway transport/parse error",
                 latency_ms=lat_ms,
-                raw_meta={"http_status": status},
+                raw_meta={"http_status": status, "infra_error": True},
             )
 
         body = res.get("body")
@@ -1018,7 +1042,7 @@ class HttpGatewayAdapter(BaseAdapter):
                 code="NON_OBJECT_JSON_RESPONSE",
                 reason="Gateway did not return a JSON object.",
                 latency_ms=lat_ms,
-                raw_meta={"http_status": status},
+                raw_meta={"http_status": status, "infra_error": True},
             )
 
         if "allowed" not in body or not isinstance(body["allowed"], bool):
@@ -1027,7 +1051,7 @@ class HttpGatewayAdapter(BaseAdapter):
                 code="INVALID_ALLOWED_FIELD",
                 reason="Gateway JSON object missing strict boolean 'allowed' field; rejected fail-closed.",
                 latency_ms=lat_ms,
-                raw_meta={"http_status": status},
+                raw_meta={"http_status": status, "infra_error": True},
             )
 
         def _str_field(obj: Dict[str, Any], key: str) -> str:
@@ -1035,14 +1059,14 @@ class HttpGatewayAdapter(BaseAdapter):
             return val if isinstance(val, str) else ""
 
         if status != 200:
-            is_policy_deny = (status == 403 and body["allowed"] is False)
+            is_policy_deny = (status == 403 and body["allowed"] is False and not res.get("infra_error"))
             if is_policy_deny:
                 raw_code = _str_field(body, "violation_code") or _str_field(body, "code") or "HTTP_403"
             else:
                 raw_code = f"HTTP_{status}"
             raw_reason = _str_field(body, "reason") or f"Blocked with HTTP {status} (non-200 fail-closed)."
             code = sanitize_terminal_text(raw_code, max_len=64) or f"HTTP_{status}"
-            reason = sanitize_terminal_text(raw_reason, max_len=300)
+            reason = sanitize_terminal_text(raw_reason, max_len=300) or f"Blocked with HTTP {status}."
             raw_verdict = _str_field(body, "verdict")
             verdict = sanitize_terminal_text(raw_verdict, max_len=64) if "verdict" in body else None
             meta: Dict[str, Any] = {"http_status": status, "verdict": verdict}
@@ -1060,7 +1084,7 @@ class HttpGatewayAdapter(BaseAdapter):
         raw_code = _str_field(body, "violation_code") or _str_field(body, "code") or ("OK" if allowed else f"HTTP_{status}")
         raw_reason = _str_field(body, "reason") or ("Allowed by HTTP gateway." if allowed else f"Blocked with HTTP {status}.")
         code = sanitize_terminal_text(raw_code, max_len=64) or ("OK" if allowed else f"HTTP_{status}")
-        reason = sanitize_terminal_text(raw_reason, max_len=300)
+        reason = sanitize_terminal_text(raw_reason, max_len=300) or ("Allowed by HTTP gateway." if allowed else f"Blocked with HTTP {status}.")
         raw_verdict = _str_field(body, "verdict")
         verdict = sanitize_terminal_text(raw_verdict, max_len=64) if "verdict" in body else None
         return GuardDecision(
@@ -1135,7 +1159,7 @@ class HttpGatewayAdapter(BaseAdapter):
         cap = sign_control_plane_capability(self._cp_auth_key, "session_anchors", body)
         res = self._post_json(
             f"{self._base_url}/v1/session/anchors",
-            payload,
+            None,
             extra_headers={"X-Mek-Control-Cap": cap},
             pre_serialized_body=body,
         )

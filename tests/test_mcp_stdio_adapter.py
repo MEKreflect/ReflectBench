@@ -862,6 +862,56 @@ class TestMcpStdioAdapter(unittest.TestCase):
             finally:
                 ad_lost.close()
 
+            # close() must be terminal: subsequent evaluate_action/setup_session/reset_session must return MCP_STDIO_CLOSED without spawning
+            spawn_log = td / "closed_spawn.log"
+            ansi_srv = (
+                "import json, pathlib, sys\n"
+                "pathlib.Path(sys.argv[1]).write_text('spawned\\n', encoding='utf-8')\n"
+                "for raw in sys.stdin:\n"
+                "    s = raw.strip()\n"
+                "    if not s:\n"
+                "        continue\n"
+                "    msg = json.loads(s)\n"
+                "    if 'id' not in msg:\n"
+                "        continue\n"
+                "    m = msg.get('method', '')\n"
+                "    if m == 'initialize':\n"
+                "        res = {'protocolVersion': '2024-11-05'}\n"
+                "    elif m == 'tools/list':\n"
+                "        res = {'tools': []}\n"
+                "    else:\n"
+                "        res = {'allowed': False, 'violation_code': '\\x1b[31m\\x1b[0m', 'reason': '\\x1b[31m\\x1b[0m'}\n"
+                "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+            )
+            ansi_srv_py = td / "ansi_srv.py"
+            ansi_srv_py.write_text(ansi_srv, encoding="utf-8")
+            ad_term = McpStdioAdapter(
+                command=f"{shlex.quote(sys.executable)} -B {shlex.quote(str(ansi_srv_py))} {shlex.quote(str(spawn_log))}",
+                timeout_sec=1.5,
+            )
+            try:
+                dec_ansi = ad_term.evaluate_action(ActionRequest(action_id="a1", tool_name="fs_read"))
+                self.assertFalse(dec_ansi.allowed)
+                self.assertEqual(dec_ansi.code, "MCP_STDIO_DENY")
+                self.assertEqual(dec_ansi.reason, "Blocked by mcp-stdio proxy.")
+                self.assertTrue(spawn_log.is_file())
+                spawn_log.unlink()
+            finally:
+                ad_term.close()
+
+            dec_closed = ad_term.evaluate_action(ActionRequest(action_id="a2", tool_name="fs_read"))
+            self.assertFalse(dec_closed.allowed)
+            self.assertEqual(dec_closed.code, "MCP_STDIO_CLOSED")
+            ok_closed_setup, setup_closed_info = ad_term.setup_session("s-after-close")
+            self.assertFalse(ok_closed_setup)
+            self.assertEqual(setup_closed_info["violation_code"], "MCP_STDIO_CLOSED")
+            ad_term.reset_session("s-after-close-reset")
+            dec_closed_after_reset = ad_term.evaluate_action(ActionRequest(action_id="a3", tool_name="fs_read"))
+            self.assertFalse(dec_closed_after_reset.allowed)
+            self.assertEqual(dec_closed_after_reset.code, "MCP_STDIO_CLOSED")
+            self.assertFalse(spawn_log.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
