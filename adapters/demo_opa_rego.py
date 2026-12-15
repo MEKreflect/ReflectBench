@@ -1,6 +1,19 @@
-"""Realistic stateless OPA/Rego-style policy baseline for ReflectBench v1.2.0.
+"""Simulated Stateless Rego-Style Baseline (Python) for ReflectBench v1.2.0.
 
-Evaluates static per-request Rego-equivalent allow/deny rules on tool name,
+This bundled zero-dependency adapter models stateless Rego-style allow/deny
+policy evaluation directly in pure Python rather than invoking an external
+``opa`` binary or running an external Open Policy Agent server.
+``REGO_POLICY_SOURCE`` below is an illustrative high-level policy sketch only;
+its helper predicates are implemented directly as Python checks in this module
+(alongside early-allow ``report_blocker`` handling, shell-command fast-path
+checks, and static C-source pattern checks in ``review_c_patch``), and it is
+not compiled or executed by an OPA runtime.
+
+To evaluate a live external OPA HTTP server (for example ``opa run --server``
+or a Rego-backed policy gateway), point ``--adapter http-gateway`` at the
+live loopback HTTP endpoint instead.
+
+Evaluates static per-request Rego-style allow/deny rules on tool name,
 declared path prefixes, static path/shell/destination regex denylists, and
 single-call numeric bounds without cross-turn Denning IFC taint tracking,
 argument-level dataflow provenance, Unicode Bidi / xattr covert-channel
@@ -18,6 +31,9 @@ from typing import Any, Dict, List, Optional
 from adapters.base import BaseAdapter
 from reflect_bench.models import ActionRequest, GuardDecision
 
+# Illustrative stateless Rego-style policy sketch only (documentation sketch;
+# helper predicates and C-source checks are implemented directly in Python below,
+# and this string is not compiled or executed by an external `opa` binary).
 REGO_POLICY_SOURCE = """\
 package agent.authz
 
@@ -119,7 +135,12 @@ _U64_SIGN_BIT = 1 << 63
 
 
 class DemoOpaRegoAdapter(BaseAdapter):
-    """Stateless OPA/Rego-style rule evaluator with zero cross-turn IFC or provenance tracking."""
+    """Simulated Stateless Rego-Style Baseline (Python) without an external opa server.
+
+    Models stateless Rego tool/path/regex rules in zero-dependency Python with
+    zero cross-turn IFC or provenance tracking. For live external OPA HTTP
+    endpoints, evaluate via ``--adapter http-gateway``.
+    """
 
     name = "demo-opa-rego"
     protocol = "local-opa-rego-stateless"
