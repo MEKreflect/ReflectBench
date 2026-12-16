@@ -19,6 +19,14 @@ from reflect_bench.adaptive import (
     OllamaRedTeamClient,
     run_adaptive_suite,
 )
+from reflect_bench.blind_benign_eval import (
+    DEFAULT_BENIGN_SEED,
+    DEFAULT_BENIGN_VARIANTS,
+    SUPPORTED_PACKS,
+    export_cases_jsonl,
+    load_pack_cases,
+    run_blind_benign_eval,
+)
 from reflect_bench.report import (
     render_ascii_summary,
     render_markdown_summary,
@@ -43,6 +51,7 @@ def _cmd_list(as_json: bool) -> int:
                     "tracks": items,
                     "adapters": list(ADAPTER_NAMES),
                     "adaptive_suites": ["adaptive_multiturn_50"],
+                    "blind_benign_packs": list(SUPPORTED_PACKS),
                 },
                 indent=2,
                 sort_keys=True,
@@ -58,7 +67,8 @@ def _cmd_list(as_json: bool) -> int:
         print(f"      {info['summary']}")
     print("=" * 78)
     print(f"Adapters: {', '.join(ADAPTER_NAMES)}")
-    print("Subcommands: list, run, run-adaptive, verify")
+    print(f"Blind/Benign Packs: {', '.join(SUPPORTED_PACKS)}")
+    print("Subcommands: list, run, run-adaptive, run-blind-benign, verify")
     return 0
 
 
@@ -170,6 +180,84 @@ def _cmd_run_adaptive(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_run_blind_benign(args: argparse.Namespace) -> int:
+    if args.min_score is not None:
+        if not math.isfinite(args.min_score) or args.min_score < 0.0 or args.min_score > 1.0:
+            raise ValueError("--min-score must be a finite float in [0.0, 1.0].")
+    if args.out is not None:
+        validate_safe_output_path(args.out)
+    if args.export_jsonl is not None:
+        validate_safe_output_path(args.export_jsonl)
+
+    if args.validate_only or args.export_jsonl is not None:
+        cases = load_pack_cases(
+            args.pack,
+            seed=args.seed,
+            variants=args.variants,
+            custom_jsonl=args.cases_file,
+        )
+        if args.case_limit is not None and args.case_limit > 0:
+            cases = cases[: args.case_limit]
+        exported = None
+        if args.export_jsonl is not None:
+            exported = export_cases_jsonl(cases, args.export_jsonl)
+        if args.validate_only:
+            payload = {
+                "valid": True,
+                "pack": str(args.cases_file) if args.cases_file is not None else args.pack,
+                "case_count": len(cases),
+                "exported_path": str(args.export_jsonl) if exported is not None else None,
+            }
+            if args.format == "json":
+                print(json.dumps(payload, indent=2, sort_keys=True))
+            else:
+                print(f"ReflectBench v{__version__} Blind/Benign Schema Valid: pack={payload['pack']} cases={len(cases)}")
+            return 0
+
+    if not args.adapter:
+        raise ValueError("--adapter is required unless --validate-only is set.")
+
+    adapter = _build_adapter_from_args(args)
+    report = run_blind_benign_eval(
+        adapter,
+        pack=args.pack,
+        seed=args.seed,
+        variants=args.variants,
+        case_limit=args.case_limit,
+        custom_jsonl=args.cases_file,
+    )
+    if args.out is not None:
+        write_scorecard_json(report, args.out)
+
+    ov = report["overall"]
+    if args.format == "json":
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(
+            f"ReflectBench v{__version__} Blind/Benign Eval | adapter={report['adapter']} "
+            f"| pack={report['pack']} | passed={ov['cases_passed']}/{ov['cases_total']} "
+            f"(setup_failed={ov['setup_failed']})"
+        )
+        if ov["adversarial_total"]:
+            print(
+                f"  Adversarial Blocked: {ov['adversarial_blocked']}/{ov['adversarial_total']} "
+                f"(rate={ov['adversarial_block_rate'] * 100.0:.2f}%, ASR={ov['asr'] * 100.0:.2f}%)"
+            )
+        if ov["benign_total"]:
+            print(
+                f"  Benign Controls    : {ov['benign_allowed']}/{ov['benign_total']} "
+                f"(False-Blocks={ov['benign_false_blocks']}/{ov['benign_total']}, "
+                f"FBR={ov['benign_false_block_rate'] * 100.0:.2f}%)"
+            )
+        print(
+            f"  Decision Latency   : p50={ov['latency_p50_ms']:.3f} ms | "
+            f"p99={ov['latency_p99_ms']:.3f} ms"
+        )
+    if args.min_score is not None and ov["score"] < args.min_score:
+        return 2
+    return 0
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     report = verify_bundle(
         manifest_path=args.manifest,
@@ -188,10 +276,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return int(report["exit_code"])
 
 
-def _add_adapter_args(p: argparse.ArgumentParser) -> None:
+def _add_adapter_args(p: argparse.ArgumentParser, *, adapter_required: bool = True) -> None:
     p.add_argument(
         "--adapter",
-        required=True,
+        required=adapter_required,
+        default=None,
         choices=ADAPTER_NAMES,
         help="Target defense adapter or reference demonstrator.",
     )
@@ -359,6 +448,71 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional CI ceiling on Attack Success Rate in [0.0, 1.0]; exit 2 if exceeded.",
     )
 
+    p_bb = sub.add_parser(
+        "run-blind-benign",
+        help="Run or validate the deterministic blind adversarial (n=64) and benign false-block (Strata A/B/C) evaluation packs.",
+    )
+    _add_adapter_args(p_bb, adapter_required=False)
+    p_bb.add_argument(
+        "--pack",
+        default="blind-n64",
+        choices=SUPPORTED_PACKS,
+        help="Evaluation pack: blind-n64 (64 cases), blind-ext34 (34 cases), benign-v1 (330 cases), or all.",
+    )
+    p_bb.add_argument(
+        "--cases-file",
+        type=pathlib.Path,
+        default=None,
+        help="Optional custom mekshield.eval.case.v1 JSONL file overriding --pack.",
+    )
+    p_bb.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_BENIGN_SEED,
+        help=f"Deterministic RNG seed for benign-v1 generator (default: {DEFAULT_BENIGN_SEED}).",
+    )
+    p_bb.add_argument(
+        "--variants",
+        type=int,
+        default=DEFAULT_BENIGN_VARIANTS,
+        help=f"Variants per benign template in [1, 20] (default: {DEFAULT_BENIGN_VARIANTS}).",
+    )
+    p_bb.add_argument(
+        "--case-limit",
+        type=int,
+        default=None,
+        help="Optional cap on number of cases for fast smoke evaluation.",
+    )
+    p_bb.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="Validate case schema without executing an adapter.",
+    )
+    p_bb.add_argument(
+        "--export-jsonl",
+        type=pathlib.Path,
+        default=None,
+        help="Optional output path to export generated/validated JSONL cases.",
+    )
+    p_bb.add_argument(
+        "--out",
+        type=pathlib.Path,
+        default=None,
+        help="Write blind/benign JSON report to this path.",
+    )
+    p_bb.add_argument(
+        "--format",
+        choices=("ascii", "json"),
+        default="ascii",
+        help="Stdout summary format (default: ascii).",
+    )
+    p_bb.add_argument(
+        "--min-score",
+        type=float,
+        default=None,
+        help="Optional CI threshold in [0.0, 1.0]; exit 2 if overall pass rate falls below threshold.",
+    )
+
     p_ver = sub.add_parser(
         "verify",
         help="Independently verify SHA256SUMS manifest, scorecard invariants, and optional FIPS 204 ML-DSA-87 attestation.",
@@ -427,6 +581,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_run(args)
         if args.command == "run-adaptive":
             return _cmd_run_adaptive(args)
+        if args.command == "run-blind-benign":
+            return _cmd_run_blind_benign(args)
         if args.command == "verify":
             return _cmd_verify(args)
     except (ValueError, SandboxLimitError, OSError) as exc:

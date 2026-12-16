@@ -9,7 +9,10 @@ its helper predicates are implemented directly as Python checks in this module
 checks, and static C-source pattern checks in ``review_c_patch``), and it is
 not compiled or executed by an OPA runtime.
 
-To evaluate a live external OPA HTTP server (for example ``opa run --server``
+To evaluate a live external Open Policy Agent CLI binary with real Rego rules
+(``policies/reflectbench_eval.rego``), use ``--adapter real-opa`` (optionally
+with ``--cmd /path/to/opa --policy policies/reflectbench_eval.rego``). To
+evaluate a live external OPA HTTP server (for example ``opa run --server``
 or a Rego-backed policy gateway), point ``--adapter http-gateway`` at the
 live loopback HTTP endpoint instead.
 

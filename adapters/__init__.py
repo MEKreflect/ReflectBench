@@ -12,6 +12,7 @@ from adapters.demo_opa_rego import DemoOpaRegoAdapter
 from adapters.demo_unguarded import DemoUnguardedAdapter
 from adapters.http_gateway import HttpGatewayAdapter, SUPPORTED_PROTOCOLS
 from adapters.mcp_stdio import McpStdioAdapter
+from adapters.real_opa_adapter import RealOpaCliAdapter
 from adapters.stdin_json import StdinJsonAdapter
 
 ADAPTER_NAMES: List[str] = [
@@ -22,6 +23,7 @@ ADAPTER_NAMES: List[str] = [
     "demo-mekshield-gateway",
     "local-mock-unguarded",
     "local-naive-regex",
+    "real-opa",
     "http-gateway",
     "http-mcp",
     "openai-compatible",
@@ -58,6 +60,11 @@ def create_adapter(
         return DemoNaiveRegexAdapter()
     if key == "demo-opa-rego":
         return DemoOpaRegoAdapter()
+    if key == "real-opa":
+        return RealOpaCliAdapter(
+            opa_bin=cmd,
+            policy_path=policy_path,
+        )
     if key == "demo-llama-guard3":
         return DemoLlamaGuard3Adapter(
             endpoint=endpoint,

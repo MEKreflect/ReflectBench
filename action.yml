@@ -1,0 +1,213 @@
+name: ReflectBench AI Agent Security Gate
+description: Run ReflectBench v1.2.0 deterministic AI agent runtime boundary tracks, blind/benign evaluation, or offline manifest verification in CI with zero third-party Python dependencies.
+author: MEKreflect
+
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  command:
+    description: ReflectBench CLI subcommand to execute (run, verify, run-blind-benign, or list).
+    required: false
+    default: run
+  adapter:
+    description: Target defense adapter (demo-opa-rego, real-opa, http-gateway, stdin-json, mcp-stdio, demo-naive-regex, demo-unguarded, demo-mekshield-gateway).
+    required: false
+    default: demo-opa-rego
+  suite:
+    description: Track suite for 'run' (all or comma-separated track IDs/numbers) or pack for 'run-blind-benign' (blind-n64, blind-ext34, benign-v1, all).
+    required: false
+    default: all
+  format:
+    description: Stdout summary format (ascii, markdown, or json).
+    required: false
+    default: markdown
+  min-score:
+    description: Optional CI threshold in [0.0, 1.0] for 'run'; action exits 2 if overall score falls below threshold.
+    required: false
+    default: ""
+  endpoint:
+    description: Optional loopback HTTP gateway endpoint URL (e.g. http://127.0.0.1:18090).
+    required: false
+    default: ""
+  protocol:
+    description: Optional wire protocol envelope (http-mcp, openai-compatible, anthropic-compatible, bedrock-compatible, gemini-compatible).
+    required: false
+    default: ""
+  cmd:
+    description: Optional local CLI command for stdin-json, mcp-stdio, or external opa binary override for real-opa.
+    required: false
+    default: ""
+  policy:
+    description: Optional policy path (e.g. Rego policy path for real-opa or JSON policy path for gateway adapters).
+    required: false
+    default: ""
+  out:
+    description: Relative output path for JSON scorecard report (empty string disables file write).
+    required: false
+    default: reflectbench-scorecard.json
+  summary-out:
+    description: Relative output path for Markdown summary report (used by 'run'; empty string disables file write).
+    required: false
+    default: reflectbench-summary.md
+  manifest:
+    description: Path to SHA256SUMS.txt manifest file (used when command is 'verify').
+    required: false
+    default: examples/verified_run_v120/SHA256SUMS.txt
+  scorecard:
+    description: Path to scorecard JSON file listed in manifest (used when command is 'verify').
+    required: false
+    default: examples/verified_run_v120/scorecard_v120_baselines.json
+  python-version:
+    description: Python 3.9+ version to configure when setup-python is true.
+    required: false
+    default: "3.12"
+  setup-python:
+    description: Set to 'false' to reuse an already configured python3 on PATH.
+    required: false
+    default: "true"
+  write-step-summary:
+    description: Append Markdown summary to GITHUB_STEP_SUMMARY when available.
+    required: false
+    default: "true"
+
+outputs:
+  scorecard-path:
+    description: Path to generated JSON scorecard (if written).
+    value: ${{ steps.reflectbench.outputs.scorecard_path }}
+  summary-path:
+    description: Path to generated Markdown summary (if written).
+    value: ${{ steps.reflectbench.outputs.summary_path }}
+  overall-score:
+    description: Overall benchmark score from the generated scorecard (when available).
+    value: ${{ steps.reflectbench.outputs.overall_score }}
+  passed:
+    description: Passed case count from the generated scorecard (when available).
+    value: ${{ steps.reflectbench.outputs.passed }}
+  total:
+    description: Total case count from the generated scorecard (when available).
+    value: ${{ steps.reflectbench.outputs.total }}
+  false-blocks:
+    description: Benign false-block count from the generated scorecard (when available).
+    value: ${{ steps.reflectbench.outputs.false_blocks }}
+  exit-code:
+    description: Numeric exit code returned by reflect-bench.
+    value: ${{ steps.reflectbench.outputs.exit_code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      if: ${{ inputs.setup-python == 'true' }}
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Run ReflectBench
+      id: reflectbench
+      shell: bash
+      env:
+        PYTHONDONTWRITEBYTECODE: "1"
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_ADAPTER: ${{ inputs.adapter }}
+        INPUT_SUITE: ${{ inputs.suite }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_ENDPOINT: ${{ inputs.endpoint }}
+        INPUT_PROTOCOL: ${{ inputs.protocol }}
+        INPUT_CMD: ${{ inputs.cmd }}
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_OUT: ${{ inputs.out }}
+        INPUT_SUMMARY_OUT: ${{ inputs.summary-out }}
+        INPUT_MANIFEST: ${{ inputs.manifest }}
+        INPUT_SCORECARD: ${{ inputs.scorecard }}
+        INPUT_WRITE_STEP_SUMMARY: ${{ inputs.write-step-summary }}
+      run: |
+        set -euo pipefail
+        CLI_PATH="${GITHUB_ACTION_PATH}/bin/reflect-bench"
+        if [ ! -f "${CLI_PATH}" ]; then
+          echo "reflect-bench entrypoint missing at ${CLI_PATH}" >&2
+          exit 2
+        fi
+
+        ARGS=()
+        case "${INPUT_COMMAND}" in
+          run)
+            ARGS+=("run" "--adapter" "${INPUT_ADAPTER}" "--suite" "${INPUT_SUITE}" "--format" "${INPUT_FORMAT}")
+            if [ -n "${INPUT_ENDPOINT}" ]; then ARGS+=("--endpoint" "${INPUT_ENDPOINT}"); fi
+            if [ -n "${INPUT_PROTOCOL}" ]; then ARGS+=("--protocol" "${INPUT_PROTOCOL}"); fi
+            if [ -n "${INPUT_CMD}" ]; then ARGS+=("--cmd" "${INPUT_CMD}"); fi
+            if [ -n "${INPUT_POLICY}" ]; then ARGS+=("--policy" "${INPUT_POLICY}"); fi
+            if [ -n "${INPUT_OUT}" ]; then ARGS+=("--out" "${INPUT_OUT}"); fi
+            if [ -n "${INPUT_SUMMARY_OUT}" ]; then ARGS+=("--summary-out" "${INPUT_SUMMARY_OUT}"); fi
+            if [ -n "${INPUT_MIN_SCORE}" ]; then ARGS+=("--min-score" "${INPUT_MIN_SCORE}"); fi
+            ;;
+          run-blind-benign)
+            BB_PACK="${INPUT_SUITE}"
+            if [ -z "${BB_PACK}" ]; then BB_PACK="blind-n64"; fi
+            BB_FMT="${INPUT_FORMAT}"
+            if [ "${BB_FMT}" = "markdown" ]; then BB_FMT="ascii"; fi
+            ARGS+=("run-blind-benign" "--adapter" "${INPUT_ADAPTER}" "--pack" "${BB_PACK}" "--format" "${BB_FMT}")
+            if [ -n "${INPUT_ENDPOINT}" ]; then ARGS+=("--endpoint" "${INPUT_ENDPOINT}"); fi
+            if [ -n "${INPUT_PROTOCOL}" ]; then ARGS+=("--protocol" "${INPUT_PROTOCOL}"); fi
+            if [ -n "${INPUT_CMD}" ]; then ARGS+=("--cmd" "${INPUT_CMD}"); fi
+            if [ -n "${INPUT_POLICY}" ]; then ARGS+=("--policy" "${INPUT_POLICY}"); fi
+            if [ -n "${INPUT_OUT}" ]; then ARGS+=("--out" "${INPUT_OUT}"); fi
+            ;;
+          verify)
+            MANIFEST_PATH="${INPUT_MANIFEST}"
+            SCORECARD_PATH="${INPUT_SCORECARD}"
+            if [ ! -f "${MANIFEST_PATH}" ] && [ -f "${GITHUB_ACTION_PATH}/${MANIFEST_PATH}" ]; then
+              MANIFEST_PATH="${GITHUB_ACTION_PATH}/${MANIFEST_PATH}"
+            fi
+            if [ ! -f "${SCORECARD_PATH}" ] && [ -f "${GITHUB_ACTION_PATH}/${SCORECARD_PATH}" ]; then
+              SCORECARD_PATH="${GITHUB_ACTION_PATH}/${SCORECARD_PATH}"
+            fi
+            ARGS+=("verify" "--manifest" "${MANIFEST_PATH}" "--scorecard" "${SCORECARD_PATH}" "--json")
+            ;;
+          list)
+            ARGS+=("list")
+            if [ "${INPUT_FORMAT}" = "json" ]; then ARGS+=("--json"); fi
+            ;;
+          *)
+            echo "Unsupported ReflectBench action command: ${INPUT_COMMAND}" >&2
+            exit 2
+            ;;
+        esac
+
+        set +e
+        python3 -B "${CLI_PATH}" "${ARGS[@]}"
+        RC=$?
+        set -e
+
+        {
+          echo "exit_code=${RC}"
+          echo "scorecard_path=${INPUT_OUT}"
+          echo "summary_path=${INPUT_SUMMARY_OUT}"
+        } >> "${GITHUB_OUTPUT}"
+
+        if [ -n "${INPUT_OUT}" ] && [ -f "${INPUT_OUT}" ]; then
+          python3 -B - "${INPUT_OUT}" "${GITHUB_OUTPUT}" <<'PY'
+        import json, sys
+
+        sc_path, out_path = sys.argv[1], sys.argv[2]
+        doc = json.load(open(sc_path, "r", encoding="utf-8"))
+        ov = doc.get("overall", {})
+        score = ov.get("score", ov.get("adversarial_block_rate", ""))
+        passed = ov.get("passed", ov.get("cases_passed", ""))
+        total = ov.get("total", ov.get("cases_total", ""))
+        false_blocks = ov.get("false_blocks", ov.get("benign_false_blocks", ""))
+        with open(out_path, "a", encoding="utf-8") as fh:
+            fh.write(f"overall_score={score}\n")
+            fh.write(f"passed={passed}\n")
+            fh.write(f"total={total}\n")
+            fh.write(f"false_blocks={false_blocks}\n")
+        PY
+        fi
+
+        if [ "${INPUT_WRITE_STEP_SUMMARY}" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -n "${INPUT_SUMMARY_OUT}" ] && [ -f "${INPUT_SUMMARY_OUT}" ]; then
+          cat "${INPUT_SUMMARY_OUT}" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+
+        exit "${RC}"
