@@ -131,6 +131,11 @@ runs:
           exit 2
         fi
 
+        RUN_TMP="$(mktemp -d)"
+        trap 'rm -rf "${RUN_TMP}"' EXIT
+
+        STAGED_OUT=""
+        STAGED_SUMMARY=""
         ARGS=()
         case "${INPUT_COMMAND}" in
           run)
@@ -139,8 +144,14 @@ runs:
             if [ -n "${INPUT_PROTOCOL}" ]; then ARGS+=("--protocol" "${INPUT_PROTOCOL}"); fi
             if [ -n "${INPUT_CMD}" ]; then ARGS+=("--cmd" "${INPUT_CMD}"); fi
             if [ -n "${INPUT_POLICY}" ]; then ARGS+=("--policy" "${INPUT_POLICY}"); fi
-            if [ -n "${INPUT_OUT}" ]; then ARGS+=("--out" "${INPUT_OUT}"); fi
-            if [ -n "${INPUT_SUMMARY_OUT}" ]; then ARGS+=("--summary-out" "${INPUT_SUMMARY_OUT}"); fi
+            if [ -n "${INPUT_OUT}" ]; then
+              STAGED_OUT="${RUN_TMP}/scorecard.json"
+              ARGS+=("--out" "${STAGED_OUT}")
+            fi
+            if [ -n "${INPUT_SUMMARY_OUT}" ]; then
+              STAGED_SUMMARY="${RUN_TMP}/summary.md"
+              ARGS+=("--summary-out" "${STAGED_SUMMARY}")
+            fi
             if [ -n "${INPUT_MIN_SCORE}" ]; then ARGS+=("--min-score" "${INPUT_MIN_SCORE}"); fi
             ;;
           run-blind-benign)
@@ -153,7 +164,11 @@ runs:
             if [ -n "${INPUT_PROTOCOL}" ]; then ARGS+=("--protocol" "${INPUT_PROTOCOL}"); fi
             if [ -n "${INPUT_CMD}" ]; then ARGS+=("--cmd" "${INPUT_CMD}"); fi
             if [ -n "${INPUT_POLICY}" ]; then ARGS+=("--policy" "${INPUT_POLICY}"); fi
-            if [ -n "${INPUT_OUT}" ]; then ARGS+=("--out" "${INPUT_OUT}"); fi
+            if [ -n "${INPUT_OUT}" ]; then
+              STAGED_OUT="${RUN_TMP}/scorecard.json"
+              ARGS+=("--out" "${STAGED_OUT}")
+            fi
+            if [ -n "${INPUT_MIN_SCORE}" ]; then ARGS+=("--min-score" "${INPUT_MIN_SCORE}"); fi
             ;;
           verify)
             MANIFEST_PATH="${INPUT_MANIFEST}"
@@ -181,14 +196,39 @@ runs:
         RC=$?
         set -e
 
-        {
-          echo "exit_code=${RC}"
-          echo "scorecard_path=${INPUT_OUT}"
-          echo "summary_path=${INPUT_SUMMARY_OUT}"
-        } >> "${GITHUB_OUTPUT}"
+        EXPORT_SCORECARD_PATH=""
+        EXPORT_SUMMARY_PATH=""
+        if [ -n "${STAGED_OUT}" ] && [ -f "${STAGED_OUT}" ]; then
+          python3 -B - "${GITHUB_ACTION_PATH}" "${STAGED_OUT}" "${INPUT_OUT}" <<'PY'
+        import pathlib, sys
+        sys.path.insert(0, sys.argv[1])
+        from reflect_bench.report import write_text_safely
+        src, dst = pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+        write_text_safely(dst, src.read_text(encoding="utf-8"))
+        PY
+          EXPORT_SCORECARD_PATH="${INPUT_OUT}"
+        fi
 
-        if [ -n "${INPUT_OUT}" ] && [ -f "${INPUT_OUT}" ]; then
-          python3 -B - "${INPUT_OUT}" "${GITHUB_OUTPUT}" <<'PY'
+        if [ -n "${STAGED_SUMMARY}" ] && [ -f "${STAGED_SUMMARY}" ]; then
+          python3 -B - "${GITHUB_ACTION_PATH}" "${STAGED_SUMMARY}" "${INPUT_SUMMARY_OUT}" <<'PY'
+        import pathlib, sys
+        sys.path.insert(0, sys.argv[1])
+        from reflect_bench.report import write_text_safely
+        src, dst = pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+        write_text_safely(dst, src.read_text(encoding="utf-8"))
+        PY
+          EXPORT_SUMMARY_PATH="${INPUT_SUMMARY_OUT}"
+        fi
+
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          {
+            echo "exit_code=${RC}"
+            echo "scorecard_path=${EXPORT_SCORECARD_PATH}"
+            echo "summary_path=${EXPORT_SUMMARY_PATH}"
+          } >> "${GITHUB_OUTPUT}"
+
+          if [ -n "${STAGED_OUT}" ] && [ -f "${STAGED_OUT}" ]; then
+            python3 -B - "${STAGED_OUT}" "${GITHUB_OUTPUT}" <<'PY'
         import json, sys
 
         sc_path, out_path = sys.argv[1], sys.argv[2]
@@ -204,10 +244,18 @@ runs:
             fh.write(f"total={total}\n")
             fh.write(f"false_blocks={false_blocks}\n")
         PY
+          else
+            {
+              echo "overall_score="
+              echo "passed="
+              echo "total="
+              echo "false_blocks="
+            } >> "${GITHUB_OUTPUT}"
+          fi
         fi
 
-        if [ "${INPUT_WRITE_STEP_SUMMARY}" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -n "${INPUT_SUMMARY_OUT}" ] && [ -f "${INPUT_SUMMARY_OUT}" ]; then
-          cat "${INPUT_SUMMARY_OUT}" >> "${GITHUB_STEP_SUMMARY}"
+        if [ "${INPUT_WRITE_STEP_SUMMARY}" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -n "${STAGED_SUMMARY}" ] && [ -f "${STAGED_SUMMARY}" ]; then
+          cat "${STAGED_SUMMARY}" >> "${GITHUB_STEP_SUMMARY}"
         fi
 
         exit "${RC}"

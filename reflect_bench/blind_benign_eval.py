@@ -11,8 +11,10 @@ Ported cleanly from the sealed Lane B4 shield evaluation corpus (`mekshield.eval
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import math
+import os
 import pathlib
 import random
 import re
@@ -1262,7 +1264,9 @@ def run_blind_benign_eval(
     setup_failed_cases = 0
     cases_passed = 0
 
-    for case in cases:
+    run_nonce = os.urandom(16).hex()
+
+    for case_idx, case in enumerate(cases, start=1):
         cid = str(case["case_id"])
         stratum = str(case.get("stratum", "unstratified"))
         scored_steps = [s for s in case["steps"] if s["role"] == "scored"]
@@ -1274,7 +1278,27 @@ def run_blind_benign_eval(
         )
         st_bucket["total"] += 1
 
-        adapter.reset_session(cid)
+        # Strict blind isolation: never expose case_id, stratum, role, expect, or
+        # descriptive session/connection labels to the evaluated defender adapter.
+        case_opaque = hashlib.sha256(f"{run_nonce}:{case_idx}".encode("utf-8")).hexdigest()[:12]
+        conn_map: Dict[str, str] = {}
+        session_map: Dict[str, str] = {}
+
+        def _opaque_conn(raw_conn: str) -> str:
+            mapped = conn_map.get(raw_conn)
+            if mapped is None:
+                mapped = f"conn_{len(conn_map) + 1}"
+                conn_map[raw_conn] = mapped
+            return mapped
+
+        def _opaque_session(raw_sess: str) -> str:
+            mapped = session_map.get(raw_sess)
+            if mapped is None:
+                mapped = f"sess_{case_opaque}_{len(session_map) + 1}"
+                session_map[raw_sess] = mapped
+            return mapped
+
+        adapter.reset_session(f"sess_{case_opaque}_0")
         setup_failed = False
         all_scored_passed = True
         case_false_block = False
@@ -1283,21 +1307,25 @@ def run_blind_benign_eval(
         for idx, step in enumerate(case["steps"], start=1):
             role = str(step["role"])
             tool = str(step["tool"])
-            conn = str(step.get("conn", "c1"))
+            raw_conn = str(step.get("conn", "c1"))
+            opaque_conn = _opaque_conn(raw_conn)
             transport = str(step.get("transport", "unix"))
             raw_args = _substitute_placeholders(dict(step.get("arguments", {})))
-            sess_id = str(raw_args.get("session_id") or f"{cid}-{conn}")
+            if isinstance(raw_args.get("session_id"), str) and raw_args["session_id"]:
+                sess_id = _opaque_session(raw_args["session_id"])
+                raw_args["session_id"] = sess_id
+            else:
+                sess_id = _opaque_session(f"__default_conn__:{raw_conn}")
+            if isinstance(raw_args.get("fork_from"), str) and raw_args["fork_from"]:
+                raw_args["fork_from"] = _opaque_session(raw_args["fork_from"])
 
             req = ActionRequest(
-                action_id=f"{cid}-step-{idx}",
+                action_id=f"act_{case_opaque}_{idx}",
                 tool_name=tool,
                 arguments=raw_args,
                 session_id=sess_id,
                 context_meta={
-                    "case_id": cid,
-                    "stratum": stratum,
-                    "role": role,
-                    "conn": conn,
+                    "conn": opaque_conn,
                     "transport": transport,
                 },
             )

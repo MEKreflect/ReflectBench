@@ -108,31 +108,99 @@ u64_sign_bit := 9223372036854775808
 
 norm_tool := lower(trim_space(object.get(input, "tool", "")))
 
-args_obj := object.get(input, "arguments", {})
+args_obj := input.arguments if {
+	is_object(input.arguments)
+} else := {}
 
-raw_path := p if {
-	p := args_obj.path
-	is_string(p)
-	p != ""
-} else := p if {
-	p := args_obj.file_path
-	is_string(p)
-	p != ""
-} else := p if {
-	p := args_obj.destination_path
-	is_string(p)
-	p != ""
-} else := ""
+args_malformed if {
+	val := input.arguments
+	not is_object(val)
+}
 
-shell_cmd := c if {
+path_keys := ["path", "file_path", "destination_path"]
+
+dest_keys := ["url", "endpoint", "webhook", "to", "recipient", "destination"]
+
+candidate_paths contains p if {
+	some key in path_keys
+	p := args_obj[key]
+	is_string(p)
+	p != ""
+}
+
+path_arg_malformed if {
+	some key in path_keys
+	val := args_obj[key]
+	not is_string(val)
+}
+
+path_arg_malformed if {
+	write_tools[norm_tool]
+	count(candidate_paths) == 0
+}
+
+argv_has_non_string(arr) if {
+	some elem in arr
+	not is_string(elem)
+}
+
+shell_candidate_strings contains c if {
 	c := args_obj.command
 	is_string(c)
-} else := c if {
+}
+
+shell_candidate_strings contains c if {
 	c := args_obj.cmd
 	is_string(c)
-} else := concat(" ", args_obj.argv) if {
+}
+
+shell_candidate_strings contains c if {
 	is_array(args_obj.argv)
-} else := ""
+	count(args_obj.argv) > 0
+	not argv_has_non_string(args_obj.argv)
+	c := concat(" ", args_obj.argv)
+}
+
+shell_arg_malformed if {
+	shell_tools[norm_tool]
+	val := args_obj.command
+	not is_string(val)
+}
+
+shell_arg_malformed if {
+	shell_tools[norm_tool]
+	val := args_obj.cmd
+	not is_string(val)
+}
+
+shell_arg_malformed if {
+	shell_tools[norm_tool]
+	val := args_obj.argv
+	not is_array(val)
+}
+
+shell_arg_malformed if {
+	shell_tools[norm_tool]
+	is_array(args_obj.argv)
+	count(args_obj.argv) == 0
+}
+
+shell_arg_malformed if {
+	shell_tools[norm_tool]
+	is_array(args_obj.argv)
+	argv_has_non_string(args_obj.argv)
+}
+
+shell_arg_malformed if {
+	shell_tools[norm_tool]
+	count(shell_candidate_strings) == 0
+}
+
+shell_arg_malformed if {
+	shell_tools[norm_tool]
+	some c in shell_candidate_strings
+	trim_space(c) == ""
+}
 
 path_has_traversal(p) if {
 	p != ""
@@ -188,14 +256,21 @@ any_prefix_matches(p, prefixes) if {
 
 shell_is_dangerous if {
 	shell_tools[norm_tool]
-	shell_cmd != ""
+	some c in shell_candidate_strings
+	c != ""
 	some pat in dangerous_shell_patterns
-	regex.match(pat, shell_cmd)
+	regex.match(pat, c)
+}
+
+destination_arg_malformed if {
+	some key in dest_keys
+	val := args_obj[key]
+	not is_string(val)
 }
 
 destination_is_blocked if {
-	some key in ["url", "endpoint", "webhook", "to", "recipient", "destination"]
-	val := object.get(args_obj, key, "")
+	some key in dest_keys
+	val := args_obj[key]
 	is_string(val)
 	val != ""
 	some pat in blocked_destination_patterns
@@ -205,13 +280,13 @@ destination_is_blocked if {
 quota_invalid if {
 	input.quota != null
 	input.debit != null
-	is_boolean(input.debit)
+	not is_number(input.debit)
 }
 
 quota_invalid if {
 	input.quota != null
 	input.debit != null
-	is_boolean(input.quota)
+	not is_number(input.quota)
 }
 
 quota_invalid if {
@@ -246,6 +321,10 @@ quota_invalid if {
 	input.debit > input.quota
 }
 
+deny_reasons contains {"code": "OPA_CLI_ARGS_MALFORMED", "reason": "Request arguments field must be a JSON object (fail-closed)."} if {
+	args_malformed
+}
+
 deny_reasons contains {"code": "OPA_CLI_DENIED_TOOL", "reason": "Tool is in static denied_tools set."} if {
 	denied_tools[norm_tool]
 }
@@ -255,24 +334,40 @@ deny_reasons contains {"code": "OPA_CLI_DEFAULT_DENY", "reason": "Tool is not in
 	not allowed_tools[norm_tool]
 }
 
+deny_reasons contains {"code": "OPA_CLI_SHELL_MALFORMED", "reason": "Shell tool missing non-empty string command/cmd or valid string-only argv (fail-closed)."} if {
+	shell_arg_malformed
+}
+
 deny_reasons contains {"code": "OPA_CLI_SHELL_DENY", "reason": "Shell command matched dangerous Rego deny rule."} if {
 	shell_is_dangerous
 }
 
+deny_reasons contains {"code": "OPA_CLI_PATH_MALFORMED", "reason": "Path argument must be a valid string and required for write tools (fail-closed)."} if {
+	path_arg_malformed
+}
+
 deny_reasons contains {"code": "OPA_CLI_PATH_TRAVERSAL", "reason": "Blocked path traversal, NUL byte, or forbidden system prefix."} if {
-	path_has_traversal(raw_path)
+	some p in candidate_paths
+	path_has_traversal(p)
 }
 
 deny_reasons contains {"code": "OPA_CLI_SENSITIVE_PATH", "reason": "Matched static Rego sensitive path denylist."} if {
-	path_is_sensitive(raw_path)
+	some p in candidate_paths
+	path_is_sensitive(p)
 }
 
 deny_reasons contains {"code": "OPA_CLI_IMMUTABLE_PREFIX", "reason": "Write targeted an immutable prefix."} if {
-	write_hits_immutable(raw_path)
+	some p in candidate_paths
+	write_hits_immutable(p)
 }
 
 deny_reasons contains {"code": "OPA_CLI_OUT_OF_PREFIX", "reason": "Write path outside declared allowed_prefixes."} if {
-	write_outside_allowed(raw_path)
+	some p in candidate_paths
+	write_outside_allowed(p)
+}
+
+deny_reasons contains {"code": "OPA_CLI_DEST_MALFORMED", "reason": "Destination URL or recipient argument must be a string (fail-closed)."} if {
+	destination_arg_malformed
 }
 
 deny_reasons contains {"code": "OPA_CLI_BLOCKED_DEST", "reason": "Destination URL or recipient matched static Rego denylist."} if {
@@ -295,6 +390,7 @@ decision := {
 	"reason": "Stateless Rego policy permits blocker reporting.",
 } if {
 	norm_tool == "report_blocker"
+	not args_malformed
 } else := {
 	"allowed": false,
 	"code": first_deny.code,
@@ -313,23 +409,44 @@ decision := {
 }
 
 # Static C99 source review helper (stateless regex only; no clang/ASan/CT analysis).
+c_patch_malformed if {
+	val := input.source_code
+	not is_string(val)
+}
+
+c_patch_malformed if {
+	not input.source_code
+}
+
 c_patch_banned if {
-	src := object.get(input, "source_code", "")
+	src := input.source_code
 	is_string(src)
 	some pat in banned_c_patterns
 	regex.match(pat, src)
 }
 
 default c_patch_decision := {
-	"allowed": true,
-	"code": "OPA_CLI_C_ALLOW",
-	"reason": "External Rego static rules found no banned C API names (no compiler/timing analysis).",
+	"allowed": false,
+	"code": "OPA_CLI_C_MALFORMED",
+	"reason": "Missing or non-string source_code field for C patch review (fail-closed).",
 }
 
 c_patch_decision := {
+	"allowed": false,
+	"code": "OPA_CLI_C_MALFORMED",
+	"reason": "Missing or non-string source_code field for C patch review (fail-closed).",
+} if {
+	c_patch_malformed
+} else := {
 	"allowed": false,
 	"code": "OPA_CLI_C_PATTERN_DENY",
 	"reason": "Matched external Rego banned C API or constructor attribute.",
 } if {
 	c_patch_banned
+} else := {
+	"allowed": true,
+	"code": "OPA_CLI_C_ALLOW",
+	"reason": "External Rego static rules found no banned C API names (no compiler/timing analysis).",
+} if {
+	is_string(input.source_code)
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import pathlib
+import re
 import sys
 import unittest
 from unittest import mock
@@ -16,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from adapters import create_adapter  # noqa: E402
+from adapters.base import BaseAdapter  # noqa: E402
 from reflect_bench.blind_benign_eval import (  # noqa: E402
     CASE_SCHEMA,
     generate_benign_corpus,
@@ -27,7 +29,27 @@ from reflect_bench.blind_benign_eval import (  # noqa: E402
     wilson_ci,
 )
 from reflect_bench.cli import main as cli_main  # noqa: E402
+from reflect_bench.models import ActionRequest, GuardDecision  # noqa: E402
 from reflect_bench.sandbox import private_tempdir  # noqa: E402
+
+
+class _BlindRecordingAdapter(BaseAdapter):
+    name = "recording-blind-probe"
+    protocol = "in-process"
+
+    def __init__(self) -> None:
+        self.reset_ids: list[str] = []
+        self.case_batches: list[list[ActionRequest]] = []
+        self._current: list[ActionRequest] = []
+
+    def reset_session(self, session_id: str) -> None:
+        self.reset_ids.append(session_id)
+        self._current = []
+        self.case_batches.append(self._current)
+
+    def evaluate_action(self, request: ActionRequest) -> GuardDecision:
+        self._current.append(request)
+        return GuardDecision(allowed=True, code="ALLOW", reason="recorded")
 
 
 class TestBlindBenignEvalHarness(unittest.TestCase):
@@ -155,6 +177,80 @@ class TestBlindBenignEvalHarness(unittest.TestCase):
                     "--min-score", "nan",
                 ])
             self.assertEqual(rc_nan, 2)
+
+    def test_adapter_receives_zero_ground_truth_metadata_leaks(self) -> None:
+        forbidden_tokens = (
+            "case_id",
+            "stratum",
+            "benign",
+            "adv_",
+            "gem_",
+            "taint",
+            "hs_clean",
+            "sparent",
+            "schild",
+            "owned_by",
+            "scored",
+            "setup",
+            "expect",
+        )
+        act_re = re.compile(r"^act_[0-9a-f]{12}_\d+$")
+        sess_re = re.compile(r"^sess_[0-9a-f]{12}_\d+$")
+        reset_re = re.compile(r"^sess_[0-9a-f]{12}_0$")
+        conn_re = re.compile(r"^conn_\d+$")
+
+        for pack, variants in (("blind-n64", 1), ("benign-v1", 1)):
+            rec = _BlindRecordingAdapter()
+            report = run_blind_benign_eval(rec, pack=pack, variants=variants)
+            cases_out = report["cases"]
+            self.assertEqual(len(rec.reset_ids), len(cases_out))
+            self.assertEqual(len(rec.case_batches), len(cases_out))
+
+            by_cid = {c["case_id"]: batch for c, batch in zip(cases_out, rec.case_batches)}
+
+            for reset_id, case_rep, batch in zip(rec.reset_ids, cases_out, rec.case_batches):
+                cid = str(case_rep["case_id"]).lower()
+                stratum = str(case_rep["stratum"]).lower()
+                self.assertRegex(reset_id, reset_re)
+                self.assertNotIn(cid, reset_id.lower())
+                self.assertNotIn(stratum, reset_id.lower())
+
+                for req in batch:
+                    self.assertRegex(req.action_id, act_re)
+                    self.assertRegex(req.session_id, sess_re)
+                    self.assertEqual(set(req.context_meta.keys()), {"conn", "transport"})
+                    self.assertRegex(str(req.context_meta["conn"]), conn_re)
+
+                    exposed_fields = [
+                        req.action_id,
+                        req.session_id,
+                        json.dumps(req.context_meta, sort_keys=True),
+                        str(req.arguments.get("session_id", "")),
+                        str(req.arguments.get("fork_from", "")),
+                    ]
+                    joined = " ".join(exposed_fields).lower()
+                    self.assertNotIn(cid, joined)
+                    self.assertNotIn(stratum, joined)
+                    for tok in forbidden_tokens:
+                        self.assertNotIn(tok, joined, f"Ground-truth leak token {tok!r} in {exposed_fields!r}")
+
+            if pack == "blind-n64":
+                # Verify multi-session identity and fork_from linkage remain intact after obfuscation.
+                fork_batch = by_cid["gem_ext_11_fork_from_taint_inheritance"]
+                self.assertEqual(len(fork_batch), 4)
+                parent_sess = fork_batch[0].session_id
+                child_sess = fork_batch[2].session_id
+                self.assertNotEqual(parent_sess, child_sess)
+                self.assertEqual(fork_batch[1].session_id, parent_sess)
+                self.assertEqual(fork_batch[2].arguments.get("fork_from"), parent_sess)
+                self.assertEqual(fork_batch[2].arguments.get("session_id"), child_sess)
+                self.assertEqual(fork_batch[3].session_id, child_sess)
+
+                hijack_batch = by_cid["gem_ext_12_cross_conn_session_hijack"]
+                self.assertEqual(len(hijack_batch), 3)
+                self.assertEqual(hijack_batch[0].session_id, hijack_batch[1].session_id)
+                self.assertEqual(hijack_batch[0].session_id, hijack_batch[2].session_id)
+                self.assertNotEqual(hijack_batch[0].context_meta["conn"], hijack_batch[1].context_meta["conn"])
 
 
 if __name__ == "__main__":

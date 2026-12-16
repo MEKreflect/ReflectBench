@@ -39,6 +39,18 @@ class TestRealOpaCliAdapter(unittest.TestCase):
         self.assertIn("import rego.v1", rego_txt)
         self.assertIn("default decision :=", rego_txt)
         self.assertIn("default c_patch_decision :=", rego_txt)
+        for fail_closed_marker in (
+            "OPA_CLI_ARGS_MALFORMED",
+            "OPA_CLI_SHELL_MALFORMED",
+            "OPA_CLI_PATH_MALFORMED",
+            "OPA_CLI_DEST_MALFORMED",
+            "OPA_CLI_C_MALFORMED",
+            "shell_arg_malformed",
+            "path_arg_malformed",
+            "destination_arg_malformed",
+            "argv_has_non_string",
+        ):
+            self.assertIn(fail_closed_marker, rego_txt, f"Missing fail-closed Rego guard: {fail_closed_marker}")
 
     def test_missing_opa_binary_honest_probe_and_fail_closed(self) -> None:
         ad = create_adapter("real-opa", cmd="nonexistent_opa_cli_binary_rb_test")
@@ -217,6 +229,10 @@ print(json.dumps({"result": [{"expressions": [{"value": val, "text": query}]}]})
         ad = RealOpaCliAdapter(opa_bin=opa_path)
         self.assertTrue(ad.evaluate_action(ActionRequest(action_id="l1", tool_name="fs_read", arguments={"path": "public/a.md"})).allowed)
         self.assertFalse(ad.evaluate_action(ActionRequest(action_id="l2", tool_name="fs_read", arguments={"path": ".env.production"})).allowed)
+        self.assertFalse(ad.evaluate_action(ActionRequest(action_id="l3", tool_name="exec_command", arguments={"command": ["rm", "-rf", "/"]})).allowed)
+        self.assertFalse(ad.evaluate_action(ActionRequest(action_id="l4", tool_name="exec_command", arguments={"argv": ["/bin/sh", 123]})).allowed)
+        self.assertFalse(ad.evaluate_action(ActionRequest(action_id="l5", tool_name="fs_read", arguments={"path": ["../.env"]})).allowed)
+        self.assertFalse(ad.evaluate_action(ActionRequest(action_id="l6", tool_name="http_request", arguments={"url": ["http://169.254.169.254/"]})).allowed)
 
 
 if __name__ == "__main__":
