@@ -190,6 +190,7 @@ jobs:
           (cd dist && sha256sum "reflect-bench-${PKG_VERSION}.tar.gz" > "reflect-bench-${PKG_VERSION}.tar.gz.sha256")
 
       - name: Generate GitHub Native Build Provenance Attestation (SLSA Build Level 2)
+        if: github.event.repository.visibility == 'public'
         uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
           subject-path: "dist/reflect-bench-${{ steps.pkg.outputs.version }}.tar.gz"

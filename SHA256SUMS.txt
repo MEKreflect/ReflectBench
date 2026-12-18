@@ -1,4 +1,4 @@
-34328c227f8495d7ad17f2764b30c0f91d661f92e3067974a393b4d1fa7dac72  .github/workflows/ci-slsa-openssf.yml
+386b12c48e9c26aae08f9df751d5f1a9b267c7125f64afb23322784a7d9dc453  .github/workflows/ci-slsa-openssf.yml
 3d6e52a5f93f99bdc4d650b750658971ef2a00ecae5b7eb6cddecb29cca6a99c  .gitignore
 cf24b83b08fe9700ca4e45707a36e025af31e2765ae5524e1749b7e49d3fe533  .zenodo.json
 c43dc20a1290a8cc3c94afa16ee4bba08c7493b51958ae6a7e2315e1229c80e1  CITATION.cff
