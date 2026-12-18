@@ -267,6 +267,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         expected_pk_hex=args.expected_pk,
         expected_pk_file=args.expected_pk_file,
         expected_pk_sha256=args.expected_pk_sha256,
+        allow_embedded_signer=args.allow_embedded_signer,
+        require_grader_pass=args.require_grader_pass,
         schema_path=args.schema,
     )
     if args.json:
@@ -556,6 +558,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--expected-pk-sha256",
         default=None,
         help="Optional pinned 64-hex SHA-256 fingerprint of the trusted ML-DSA-87 signer.",
+    )
+    p_ver.add_argument(
+        "--allow-embedded-signer",
+        action="store_true",
+        help="Explicitly allow unpinned self-consistency verification against the receipt-embedded ML-DSA-87 key.",
+    )
+    p_ver.add_argument(
+        "--require-grader-pass",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force or disable --require-grader-pass when invoking mek-attest-verify (default: auto-skip for policy_decision_session receipts).",
     )
     p_ver.add_argument(
         "--schema",

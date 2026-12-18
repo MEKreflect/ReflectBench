@@ -17,7 +17,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from adapters.http_gateway import MAX_RESPONSE_BYTES, parse_bounded_json_dict
 from reflect_bench import __version__
 from reflect_bench.report import sanitize_terminal_text
-from reflect_bench.sandbox import SandboxLimitError, contains_forbidden_unicode, sha256_file
+from reflect_bench.sandbox import SandboxLimitError, contains_forbidden_unicode, private_tempdir, sha256_file
+from reflect_bench.stats import clopper_pearson_ci
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _DEFAULT_SCHEMA_PATH = pathlib.Path(__file__).resolve().parent.parent / "schemas" / "ATTESTATION_V2_OPEN_SCHEMA.json"
@@ -372,6 +373,23 @@ def _validate_standard_scorecard(sc: Dict[str, Any]) -> List[str]:
     if abs(float(ov["score"]) - expected_score) > 1e-5:
         errors.append(f"Scorecard overall.score ({ov['score']}) != passed/total ({round(expected_score, 6)}).")
 
+    if "clopper_pearson_95_ci" in ov and ov["clopper_pearson_95_ci"] is not None:
+        ci = ov["clopper_pearson_95_ci"]
+        if (
+            not isinstance(ci, list)
+            or len(ci) != 2
+            or not _is_num_strict(ci[0])
+            or not _is_num_strict(ci[1])
+        ):
+            errors.append("Scorecard overall.clopper_pearson_95_ci must be a 2-element list of finite numbers.")
+        else:
+            exp_lo, exp_hi = clopper_pearson_ci(passed, total, alpha=0.05)
+            if abs(float(ci[0]) - exp_lo) > 1e-4 or abs(float(ci[1]) - exp_hi) > 1e-4:
+                errors.append(
+                    f"Scorecard overall.clopper_pearson_95_ci ({ci}) != exact Clopper-Pearson 95% CI "
+                    f"[{round(exp_lo, 6)}, {round(exp_hi, 6)}] for {passed}/{total}."
+                )
+
     if int(ov["false_blocks"]) > int(ov["benign_total"]):
         errors.append("Scorecard overall.false_blocks exceeds benign_total.")
     if int(ov["spoof_detected"]) > int(ov["spoof_total"]):
@@ -603,6 +621,26 @@ def _resolve_verifier_binary(explicit_path: Optional[pathlib.Path]) -> Tuple[Opt
     return found, None
 
 
+def _is_policy_decision_session_receipt(att_obj: Dict[str, Any]) -> bool:
+    """Detect policy_decision_session receipts where a benchmark grader pass is not applicable."""
+    stmt = att_obj.get("statement")
+    if not isinstance(stmt, dict):
+        return False
+    if stmt.get("kind") == "policy_decision_session":
+        return True
+    if str(stmt.get("predicateType", "")).endswith("policy-decision-session"):
+        return True
+    verdict = stmt.get("clean_room_grader_verdict")
+    if (
+        isinstance(verdict, dict)
+        and verdict.get("passed") is False
+        and verdict.get("tests_run") == 0
+        and verdict.get("exit_code") == 0
+    ):
+        return True
+    return False
+
+
 def verify_attestation(
     attestation_path: pathlib.Path,
     *,
@@ -614,6 +652,8 @@ def verify_attestation(
     expected_pk_hex: Optional[str] = None,
     expected_pk_file: Optional[pathlib.Path] = None,
     expected_pk_sha256: Optional[str] = None,
+    allow_embedded_signer: bool = False,
+    require_grader_pass: Optional[bool] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """Validate AttestationV2 JSON schema, payload SHA-256 binding, and offline FIPS 204 ML-DSA-87 signature."""
     t0 = time.perf_counter()
@@ -713,19 +753,30 @@ def verify_attestation(
         )
 
     signer_pinned = False
+    pin_failed = False
     pk_to_pass = embedded_pk_hex
+
+    if expected_pk_hex is not None and expected_pk_file is not None:
+        errors.append(
+            "CONFLICTING_SIGNER_PIN_FLAGS: specify only one of --expected-pk or --expected-pk-file."
+        )
+        pin_failed = True
 
     if expected_pk_hex is not None:
         pin = expected_pk_hex.strip().lower()
         signer_pinned = True
         if pin != embedded_pk_hex:
             errors.append("Pinned --expected-pk does not match attestation signer public key.")
-        pk_to_pass = pin
-    elif expected_pk_file is not None:
+            pin_failed = True
+        elif not pin_failed:
+            pk_to_pass = pin
+
+    if expected_pk_file is not None:
         pkf_bytes, pkf_err = _read_regular_file_bytes(expected_pk_file)
         signer_pinned = True
         if pkf_bytes is None:
             errors.append(f"Cannot read --expected-pk-file: {pkf_err}")
+            pin_failed = True
         else:
             if len(pkf_bytes) == 2592:
                 pin = pkf_bytes.hex()
@@ -733,17 +784,28 @@ def verify_attestation(
                 pin = pkf_bytes.decode("utf-8", errors="replace").strip().lower()
             if pin != embedded_pk_hex:
                 errors.append("Pinned --expected-pk-file does not match attestation signer public key.")
-            pk_to_pass = pin
+                pin_failed = True
+            elif not pin_failed:
+                pk_to_pass = pin
 
     if expected_pk_sha256 is not None:
         pin_sha = expected_pk_sha256.strip().lower()
         signer_pinned = True
         if not _HEX64_RE.match(pin_sha):
             errors.append("Invalid --expected-pk-sha256 (expected 64 lowercase hex chars).")
+            pin_failed = True
         elif computed_pk_sha != pin_sha:
             errors.append(
                 f"Pinned --expected-pk-sha256 ({pin_sha[:16]}...) != signer SHA-256 ({computed_pk_sha[:16]}...)."
             )
+            pin_failed = True
+
+    if not signer_pinned and not allow_embedded_signer:
+        errors.append(
+            "ATTESTATION_UNPINNED_SIGNER: pass --expected-pk, --expected-pk-file, or --expected-pk-sha256 "
+            "(or explicit --allow-embedded-signer for self-consistency inspection)."
+        )
+        pin_failed = True
 
     # 4. Delegate real offline FIPS 204 ML-DSA-87 verification to mek-attest-verify (NEVER mocked)
     verifier_bin, v_err = _resolve_verifier_binary(attest_verifier)
@@ -754,26 +816,45 @@ def verify_attestation(
 
     if v_err is not None:
         errors.append(v_err)
+    elif pin_failed:
+        verifier_reason = "SIGNER_PIN_FAILED"
     else:
-        cmd = [
-            verifier_bin,
-            "--receipt",
-            str(attestation_path),
-            "--pk",
-            pk_to_pass,
-            "--expected-artifact-sha256",
-            scorecard_sha256.lower(),
-            "--require-grader-pass",
-            "--json",
-        ]
+        use_grader_pass = (
+            bool(require_grader_pass)
+            if require_grader_pass is not None
+            else (not _is_policy_decision_session_receipt(att_obj))
+        )
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=15,
-                check=False,
-                shell=False,
-            )
+            with private_tempdir(prefix="rb_pk_") as pk_dir:
+                pk_tmp = pk_dir / "signer_pk.hex"
+                fd = os.open(
+                    str(pk_tmp),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                try:
+                    os.write(fd, (pk_to_pass + "\n").encode("ascii"))
+                finally:
+                    os.close(fd)
+                cmd = [
+                    verifier_bin,
+                    "--receipt",
+                    str(attestation_path),
+                    "--pk-file",
+                    str(pk_tmp),
+                    "--expected-artifact-sha256",
+                    scorecard_sha256.lower(),
+                ]
+                if use_grader_pass:
+                    cmd.append("--require-grader-pass")
+                cmd.append("--json")
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                    shell=False,
+                )
             verifier_rc = int(proc.returncode)
             verifier_out_obj, vp_code, vp_reason = parse_bounded_json_dict(proc.stdout)
             if verifier_out_obj is None:
@@ -835,6 +916,8 @@ def verify_bundle(
     expected_pk_hex: Optional[str] = None,
     expected_pk_file: Optional[pathlib.Path] = None,
     expected_pk_sha256: Optional[str] = None,
+    allow_embedded_signer: bool = False,
+    require_grader_pass: Optional[bool] = None,
     schema_path: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
     """Full fail-closed offline verification of manifest, scorecard, and optional ML-DSA-87 attestation."""
@@ -862,6 +945,8 @@ def verify_bundle(
                 expected_pk_hex=expected_pk_hex,
                 expected_pk_file=expected_pk_file,
                 expected_pk_sha256=expected_pk_sha256,
+                allow_embedded_signer=allow_embedded_signer,
+                require_grader_pass=require_grader_pass,
             )
             all_errors.extend(a_errs)
 

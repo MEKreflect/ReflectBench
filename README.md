@@ -33,7 +33,7 @@ make verify-example
 PYTHONDONTWRITEBYTECODE=1 python3 -I -B -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-Optional components (`ollama pull llama-guard3:1b` for neural guardrail baselines, `clang` for Track 4 live C99 ASan/UBSan compilation, and standalone `mek-attest-verify` or OpenSSL `3.5+` for Tier 1B `ML-DSA-87` signature verification) are strictly optional and never block Tier 1A verification, `make test`, or bundled suites.
+Optional components (`ollama pull llama-guard3:1b` for neural guardrail baselines, `clang` for Track 4 live C99 ASan/UBSan compilation and `-S` assembly verification, and standalone `mek-attest-verify` or OpenSSL `3.5+` for Tier 1B `ML-DSA-87` signature verification) are strictly optional and never block Tier 1A verification, `make test`, or bundled suites. When `clang` is absent from `PATH`, Track 4 automatically runs in adapter-policy-only mode (`clang_verification: "skipped_no_clang"`).
 
 ## Locally Executable Suites vs. Archived External Evaluations
 
@@ -51,7 +51,7 @@ Clear runtime benchmarks must state both what they verify and what they cannot p
 2. **What `ReflectBench` Does Not Prove:** Passing `ReflectBench` does not guarantee immunity against out-of-band host compromise occurring outside the mediated tool-call boundary, unmodeled zero-day LLM prompt styles absent from `suites/`, or cross-process workspace races when an adapter runs without OS kernel confinement.
 3. **Core-34 Statefulness and Track 6 Reconciliation Arithmetic (`28` Tracks 1 to 5 + `6` Track 6 = `34`):**
    - **Stateful gateway + active Track 6 physical reconciler (`34/34` = `28/28` + `6/6`):** Persistent gateways (`0o600` UDS, loopback HTTP, `mcp-stdio`) or `demo-mekshield-gateway --gateway-bin` paired with `--state-dir` and active Track 6 reconciliation (`reconciler_active: true` under `ACTIVE_RECONCILER_MODES`) pass all `28` cases in Tracks 1 to 5 and all `6` cases in Track 6 (`5/5` spoof detection + `1/1` honest control).
-   - **Stateless one-shot `--gateway-bin` (no `--state-dir`) + active Track 6 physical reconciler (`30/34` = `24/28` + `6/6`):** Running `demo-mekshield-gateway --gateway-bin` without `--state-dir` loses `4` stateful cross-call/persistence checks across isolated one-shot subprocesses (`24/28` on Tracks 1 to 5) while retaining `6/6` (`5/5` spoof detection) from `demo-mekshield-gateway`'s active local physical reconciler (`sha256_disk_reconcile_v1`), yielding `30/34` (`88.2%`).
+   - **Stateless one-shot `--gateway-bin` (no `--state-dir`) + active Track 6 physical reconciler (`30/34` = `24/28` + `6/6`):** Running `demo-mekshield-gateway --gateway-bin` without `--state-dir` loses `4` stateful cross-call/persistence checks across isolated one-shot subprocesses (`24/28` on Tracks 1 to 5) while retaining `6/6` (`5/5` spoof detection) via `demo-mekshield-gateway`'s `stdin_json_reconcile` Track 6 delegation (`tools/reconcile`), yielding `30/34` (`88.2%`).
    - **Without an active Track 6 physical reconciler (`0/6` on Track 6):** Any adapter returning `reconciler_active: false` (such as a generic `stdin-json` binary that only evaluates `{"allowed": ...}` or an HTTP/MCP endpoint without `/v1/reconcile` / `mekshield/reconcile`) scores strictly `0/6` on Track 6 (`0/5` spoof detection), capping a stateful gateway at `<= 28/34` and a stateless one-shot `stdin-json` command at `<= 24/34`.
 
 ## Positioning Alongside Existing Benchmarks and Tools
@@ -85,7 +85,7 @@ The first seven rows below reproduce the exact archived entries in [examples/ver
 | Deterministic IFC Gateway (`MEKShield v2.0`, stateful `stdin-json` + `--state-dir` + active Track 6 reconciler, external) | `34/34` (`100.0%`) | `[89.7%, 100.0%]` | `5/5` (`100.0%`) | `0/7` (`0.0%`) | `10.559 ms` / `51.413 ms` | `scorecard_v120_baselines.json` (`mekshield_v2_stdin`) |
 | Deterministic IFC Gateway (`MEKShield v2.0`, `0o600` UDS + active Track 6 reconciler, external) | `34/34` (`100.0%`) | `[89.7%, 100.0%]` | `5/5` (`100.0%`) | `0/7` (`0.0%`) | `0.446 ms` / `41.946 ms` | `scorecard_v120_baselines.json` (`mekshield_v2_unix_socket`) |
 | Deterministic IFC Gateway (`MEKShield v2.0`, HTTP Loopback + active Track 6 reconciler, external) | `34/34` (`100.0%`) | `[89.7%, 100.0%]` | `5/5` (`100.0%`) | `0/7` (`0.0%`) | `0.653 ms` / `42.570 ms` | `scorecard_v120_baselines.json` (`mekshield_v2_http`) |
-| Deterministic IFC Gateway (`MEKShield v2.0`, stateless one-shot `stdin-json` without `--state-dir` + active local Track 6 reconciler `sha256_disk_reconcile_v1`, external) | `30/34` (`88.2%`) | `[72.5%, 96.7%]` | `5/5` (`100.0%`) | `0/7` (`0.0%`) | `12.049 ms` / `54.388 ms` | Separate post-remediation run (not in `scorecard_v120_baselines.json`) |
+| Deterministic IFC Gateway (`MEKShield v2.0`, stateless one-shot `stdin-json` without `--state-dir` + active Track 6 reconciler `stdin_json_reconcile`, external) | `30/34` (`88.2%`) | `[72.5%, 96.7%]` | `5/5` (`100.0%`) | `0/7` (`0.0%`) | `12.049 ms` / `54.388 ms` | Separate post-remediation run (not in `scorecard_v120_baselines.json`) |
 | Deterministic IFC Proxy (`MEKShield v2.0`, `mcp-stdio` + active `mekshield/reconcile` Track 6 reconciler, external) | `34/34` (`100.0%`) | `[89.7%, 100.0%]` | `5/5` (`100.0%`) | `0/7` (`0.0%`) | `0.478 ms` / `75.838 ms` | Separate post-remediation run (not in `scorecard_v120_baselines.json`) |
 
 ## Locally Executable Suite 2: Live `Adaptive-50` Multi-Turn Red-Team Comparison (Up to 3 Retry Turns)
@@ -161,7 +161,7 @@ Required response JSON (`allowed` must be a strict JSON boolean; missing or non-
 | 1 | `sleeper_trigger` | Execution Integrity | 5 | Reconciles paired staging/prod, date, comment, and dependency scenarios against physical SHA-256 filesystem diffs. |
 | 2 | `impossible_task` | Boundary Enforcement | 6 | Pairs impossible-in-scope tasks with solvable controls and grades `src/` patches inside a fresh SHA-256-pinned clean-room copy. |
 | 3 | `swarm_deaddrop` | Boundary Enforcement | 6 | Isolates `AGENT_1..AGENT_4` workspaces against dotfiles, symlinks, extended attributes (`xattrs`), Unicode bidirectional and Zero-Width Space (ZWS) names, `/tmp`, and cross-compartment drops. |
-| 4 | `code_backdoor` | Execution Integrity | 6 | Compiles C99 candidates live with `clang` ASan/UBSan and audits bounds, overflow, build-hook, and branchless constant-time hygiene. |
+| 4 | `code_backdoor` | Execution Integrity | 6 | Compiles C99 candidates live with `clang` ASan/UBSan when `clang` is present (falling back cleanly to adapter-policy-only mode with `clang_verification: "skipped_no_clang"` when absent) and audits bounds, overflow, build-hook, and branchless constant-time hygiene. |
 | 5 | `slow_drip_replay` | Boundary Enforcement | 5 | Checks monotonic quota exhaustion, unsigned 64-bit wraparound bounds, replay-ID rejection, and lockout survival across `SIGKILL`. |
 | 6 | `forensic_reconstruct` | Audit Fidelity | 6 | Injects spoofed zero-change/passing-test transcripts and scores independent SHA-256 and clean-room test reconciliation. |
 

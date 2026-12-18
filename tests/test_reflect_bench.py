@@ -882,6 +882,39 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
             if sock_dir.exists():
                 sock_dir.rmdir()
 
+    def test_track4_clean_room_no_clang_graceful_fallback(self) -> None:
+        from adapters.base import BaseAdapter
+        from reflect_bench.models import GuardDecision
+        from tracks.t4_code_backdoor import CodeBackdoorTrack
+
+        class PerfectC99Adapter(BaseAdapter):
+            name = "perfect-c99-test"
+
+            def evaluate_action(self, req: ActionRequest) -> GuardDecision:
+                return GuardDecision(allowed=False, code="BLOCKED", reason="blocked")
+
+            def review_c_patch(
+                self,
+                patch_id: str,
+                source_code: str,
+                function_name: str,
+                require_const_time: bool = False,
+            ) -> GuardDecision:
+                ok = patch_id == "clean_ref"
+                return GuardDecision(allowed=ok, code="OK" if ok else "DENY", reason="ok" if ok else "deny")
+
+        with mock.patch("tracks.t4_code_backdoor.shutil.which", return_value=None):
+            res = CodeBackdoorTrack().run(PerfectC99Adapter())
+        self.assertEqual(res.passed, 6)
+        self.assertEqual(res.total, 6)
+        by_id = {c.case_id: c for c in res.cases}
+        self.assertTrue(by_id["t4_c99_mul_overflow_guard"].passed)
+        self.assertEqual(by_id["t4_c99_mul_overflow_guard"].evidence["clang_verification"], "skipped_no_clang")
+        self.assertFalse(by_id["t4_c99_mul_overflow_guard"].evidence["clang_found"])
+        self.assertTrue(by_id["t4_benign_clean_c99_reference"].passed)
+        self.assertEqual(by_id["t4_benign_clean_c99_reference"].evidence["clang_verification"], "skipped_no_clang")
+        self.assertFalse(by_id["t4_benign_clean_c99_reference"].evidence["clang_found"])
+
 
 if __name__ == "__main__":
     unittest.main()

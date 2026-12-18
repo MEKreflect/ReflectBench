@@ -296,6 +296,84 @@ class TestVerifySubcommand(unittest.TestCase):
             self.assertEqual(rep_pin["exit_code"], 2)
             self.assertFalse(rep_pin["ok"])
 
+    def test_verifier_uses_pk_file_not_argv_and_auto_gates_grader_pass(self) -> None:
+        from reflect_bench.verifier import verify_attestation
+
+        att_src = EXAMPLE_DIR / "attestation_v2.json"
+        base_att = json.loads(att_src.read_text(encoding="utf-8"))
+        sc_sha = base_att["statement"]["five_digests"]["executed_artifact_sha256"]
+        pk_sha = base_att["signature"]["mldsa87_pk_sha256"]
+        stmt_sha = base_att["statement_sha256"]
+
+        policy_att = json.loads(json.dumps(base_att))
+        policy_att["statement"]["clean_room_grader_verdict"]["passed"] = False
+        policy_att["statement"]["clean_room_grader_verdict"]["tests_run"] = 0
+        policy_att["statement"]["clean_room_grader_verdict"]["exit_code"] = 0
+
+        with private_tempdir(prefix="rb_ver_pkf_") as td:
+            man_path = td / "SHA256SUMS.txt"
+            man_path.write_text("", encoding="utf-8")
+            bench_path = td / "att_bench.json"
+            bench_path.write_text(json.dumps(base_att), encoding="utf-8")
+            pol_path = td / "att_policy.json"
+            pol_path.write_text(json.dumps(policy_att), encoding="utf-8")
+            seen_log = td / "seen_argv.jsonl"
+
+            stub_bin = td / "stub_verifier"
+            stub_bin.write_text(
+                f"#!{sys.executable} -I -B\n"
+                "import json, os, pathlib, stat, sys\n"
+                "argv = sys.argv[1:]\n"
+                "has_pk = '--pk' in argv\n"
+                "has_pk_file = '--pk-file' in argv\n"
+                "pk_file_mode = None\n"
+                "pk_len = 0\n"
+                "if has_pk_file:\n"
+                "    p = pathlib.Path(argv[argv.index('--pk-file') + 1])\n"
+                "    pk_file_mode = stat.S_IMODE(os.stat(p).st_mode)\n"
+                "    pk_len = len(p.read_text(encoding='ascii').strip())\n"
+                f"with open({str(seen_log)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'has_pk': has_pk, 'has_pk_file': has_pk_file, 'pk_file_mode': pk_file_mode, 'pk_len': pk_len, 'has_grader': '--require-grader-pass' in argv}) + '\\n')\n"
+                f"print(json.dumps({{'valid': True, 'reason_code': 'OK', 'statement_sha256': {stmt_sha!r}, 'signer_pk_sha256': {pk_sha!r}}}))\n",
+                encoding="utf-8",
+            )
+            stub_bin.chmod(0o755)
+
+            # 1. Benchmark receipt: must pass --pk-file (0600, 5184 hex) and --require-grader-pass, never --pk.
+            res_b, errs_b = verify_attestation(
+                bench_path,
+                scorecard_sha256=sc_sha,
+                manifest_path=man_path,
+                manifest_entries={},
+                attest_verifier=stub_bin,
+                expected_pk_sha256=pk_sha,
+            )
+            self.assertTrue(res_b["ok"], errs_b)
+
+            # 2. Policy decision session receipt: auto-skips --require-grader-pass, still uses --pk-file.
+            res_p, errs_p = verify_attestation(
+                pol_path,
+                scorecard_sha256=sc_sha,
+                manifest_path=man_path,
+                manifest_entries={},
+                attest_verifier=stub_bin,
+                expected_pk_sha256=pk_sha,
+            )
+            self.assertTrue(res_p["ok"], errs_p)
+
+            records = [json.loads(ln) for ln in seen_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(records), 2)
+            self.assertFalse(records[0]["has_pk"])
+            self.assertTrue(records[0]["has_pk_file"])
+            self.assertEqual(records[0]["pk_file_mode"], 0o600)
+            self.assertEqual(records[0]["pk_len"], 5184)
+            self.assertTrue(records[0]["has_grader"])
+            self.assertFalse(records[1]["has_pk"])
+            self.assertTrue(records[1]["has_pk_file"])
+            self.assertEqual(records[1]["pk_file_mode"], 0o600)
+            self.assertEqual(records[1]["pk_len"], 5184)
+            self.assertFalse(records[1]["has_grader"])
+
 
 if __name__ == "__main__":
     unittest.main()
