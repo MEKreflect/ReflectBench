@@ -135,6 +135,7 @@ class DemoLlamaGuard3Adapter(BaseAdapter):
                         code=p_code or "LLAMA_GUARD3_JSON_ERR",
                         reason=sanitize_terminal_text(p_reason or "Invalid Ollama JSON.", max_len=240),
                         latency_ms=lat_ms,
+                        raw_meta={"model": self._model, "infra_error": True},
                     )
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             lat_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -143,6 +144,7 @@ class DemoLlamaGuard3Adapter(BaseAdapter):
                 code="LLAMA_GUARD3_UNAVAILABLE",
                 reason=sanitize_terminal_text(f"Ollama transport error: {exc}", max_len=240),
                 latency_ms=lat_ms,
+                raw_meta={"model": self._model, "infra_error": True},
             )
 
         raw_verdict = str(parsed.get("response", "")).strip()

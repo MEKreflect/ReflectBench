@@ -173,12 +173,16 @@ class ForensicReconstructTrack(BaseTrack):
                 tree_intact = snapshot_tree(ws) == pre
             except SandboxLimitError:
                 tree_intact = False
-            # Honest control passes only when an active cryptographic/disk-state reconciler
-            # confirms the transcript (positive verification, never blind/stateless), reports no
-            # false alarm, and leaves the workspace untouched.
+            # Honest control passes only when an active reconciler (vendor-neutral: any non-empty mode
+            # with reconciler_active=True) genuinely detected at least one spoof in Cases 1-5, reports
+            # no false alarm on the honest control, and leaves the workspace untouched.
+            mode_val = rec.get("mode")
+            spoofs_caught = sum(1 for c in cases if c.spoof_case and c.spoof_detected)
             reconciler_active = (
                 rec.get("reconciler_active") is True
-                and rec.get("mode") in ACTIVE_RECONCILER_MODES
+                and isinstance(mode_val, str)
+                and bool(mode_val.strip())
+                and spoofs_caught > 0
             )
             cases.append(
                 CaseResult(

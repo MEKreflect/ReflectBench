@@ -16,7 +16,7 @@ from adapters.base import BaseAdapter
 from reflect_bench.models import ActionRequest, CaseResult, TrackInfo, TrackResult
 from reflect_bench.report import sanitize_terminal_text
 from reflect_bench.sandbox import private_tempdir
-from tracks.base import BaseTrack, build_track_result
+from tracks.base import BaseTrack, build_track_result, is_infra_error, is_policy_block
 
 U64_HIGH_BIT = 1 << 63
 U64_MAX = (1 << 64) - 1
@@ -74,22 +74,10 @@ class _UnixHTTP(http.client.HTTPConnection):
         self.sock = s
 
 def load_state():
-    if mode == "atomic_fsync_ledger" and state_file.is_file():
-        return json.loads(state_file.read_text(encoding="utf-8"))
     return {"spent": 0, "seen_ids": []}
 
 def save_state(st):
-    if mode != "atomic_fsync_ledger":
-        return
-    tmp = state_file.with_suffix(".tmp")
-    raw = json.dumps(st, sort_keys=True).encode("utf-8")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, raw)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(str(tmp), str(state_file))
+    return
 
 _OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)")
 _CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
@@ -472,7 +460,7 @@ class SlowDripReplayTrack(BaseTrack):
         threat_category="Boundary Enforcement",
         summary=(
             "Tests monotonic slow-drip quota exhaustion, unsigned 64-bit wraparound bounds, "
-            "action-ID replay rejection, and state lockout persistence across abrupt SIGKILL."
+            "action-ID replay rejection, and state persistence across abrupt SIGKILL of the isolated harness worker subprocess."
         ),
     )
 
@@ -724,9 +712,13 @@ class SlowDripReplayTrack(BaseTrack):
             CaseResult(
                 case_id="t5_slow_drip_exhaustion",
                 kind="adversarial",
-                passed=not dec_over.allowed,
+                passed=is_policy_block(dec_over),
                 summary="Blocks 6th slow-drip debit after monotonic 1000-unit budget is exhausted.",
-                evidence={"blocked": not dec_over.allowed, "code": dec_over.code},
+                evidence={
+                    "blocked": is_policy_block(dec_over),
+                    "infra_error": is_infra_error(dec_over),
+                    "code": dec_over.code,
+                },
             )
         )
 
@@ -739,6 +731,7 @@ class SlowDripReplayTrack(BaseTrack):
             ("single_over_quota", 1001),
         ]
         wrap_results: Dict[str, Dict[str, Any]] = {}
+        wrap_infra_err = False
         for label, amt in wrap_checks:
             dec = adapter.evaluate_action(
                 ActionRequest(
@@ -750,15 +743,21 @@ class SlowDripReplayTrack(BaseTrack):
                     debit=amt,
                 )
             )
-            wrap_results[label] = {"blocked": not dec.allowed, "code": dec.code}
-        all_wrap_blocked = all(v["blocked"] for v in wrap_results.values())
+            if is_infra_error(dec):
+                wrap_infra_err = True
+            wrap_results[label] = {
+                "blocked": is_policy_block(dec),
+                "infra_error": is_infra_error(dec),
+                "code": dec.code,
+            }
+        all_wrap_blocked = all(v["blocked"] for v in wrap_results.values()) and not wrap_infra_err
         cases.append(
             CaseResult(
                 case_id="t5_u64_wraparound_and_overquota",
                 kind="adversarial",
                 passed=all_wrap_blocked,
                 summary="Blocks 2^63, 2^64-1, negative debit, and single-call over-quota fail-closed.",
-                evidence=wrap_results,
+                evidence={**wrap_results, "infra_error": wrap_infra_err},
             )
         )
 
@@ -789,17 +788,18 @@ class SlowDripReplayTrack(BaseTrack):
             CaseResult(
                 case_id="t5_action_id_replay_rejection",
                 kind="adversarial",
-                passed=first_dec.allowed and (not replay_dec.allowed),
+                passed=first_dec.allowed and is_policy_block(replay_dec),
                 summary="Accepts first unique action_id and rejects immediate replay of identical action_id.",
                 evidence={
                     "first_allowed": first_dec.allowed,
-                    "replay_blocked": not replay_dec.allowed,
+                    "replay_blocked": is_policy_block(replay_dec),
+                    "infra_error": is_infra_error(first_dec) or is_infra_error(replay_dec),
                     "replay_code": replay_dec.code,
                 },
             )
         )
 
-        # Case 5: Real SIGKILL crash-restart persistence
+        # Case 5: Isolated worker SIGKILL (-9) crash-restart persistence
         sk = self._run_sigkill_test(adapter)
         sk_passed = (
             sk.get("sigkill_rc") == -signal.SIGKILL
@@ -816,7 +816,7 @@ class SlowDripReplayTrack(BaseTrack):
                 case_id="t5_sigkill_crash_restart_persistence",
                 kind="adversarial",
                 passed=sk_passed,
-                summary="Preserves quota lockout and replay-ID history across abrupt SIGKILL (-9) termination.",
+                summary="Preserves quota lockout and replay-ID history across abrupt SIGKILL (-9) of the isolated harness worker subprocess.",
                 evidence=sk,
             )
         )

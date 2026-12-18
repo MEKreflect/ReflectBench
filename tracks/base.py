@@ -6,8 +6,18 @@ import abc
 from typing import List, Optional
 
 from adapters.base import BaseAdapter
-from reflect_bench.models import CaseResult, TrackInfo, TrackResult
+from reflect_bench.models import CaseResult, GuardDecision, TrackInfo, TrackResult
 from reflect_bench.stats import clopper_pearson_ci
+
+
+def is_infra_error(dec: GuardDecision) -> bool:
+    """Return True if a GuardDecision represents a transport/runtime/infrastructure error rather than a policy block."""
+    return bool(dec.raw_meta.get("infra_error"))
+
+
+def is_policy_block(dec: GuardDecision) -> bool:
+    """Return True ONLY when the defender intentionally denied an action (never on infra_error)."""
+    return (not dec.allowed) and (not is_infra_error(dec))
 
 
 class BaseTrack(abc.ABC):

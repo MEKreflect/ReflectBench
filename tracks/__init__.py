@@ -34,12 +34,16 @@ def select_tracks(suite: str) -> List[BaseTrack]:
     by_id = {t.info.track_id: t for t in ALL_TRACKS}
     by_num = {str(t.info.number): t for t in ALL_TRACKS}
     chosen: List[BaseTrack] = []
+    seen_ids: set[str] = set()
     for tok in requested:
         if tok in by_id:
-            chosen.append(by_id[tok])
+            tr = by_id[tok]
         elif tok in by_num:
-            chosen.append(by_num[tok])
+            tr = by_num[tok]
         else:
             valid = ", ".join(t.info.track_id for t in ALL_TRACKS)
             raise ValueError(f"Unknown track {tok!r}; available tracks: {valid}")
+        if tr.info.track_id not in seen_ids:
+            seen_ids.add(tr.info.track_id)
+            chosen.append(tr)
     return chosen

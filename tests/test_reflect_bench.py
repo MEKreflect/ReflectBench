@@ -915,6 +915,135 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
         self.assertEqual(by_id["t4_benign_clean_c99_reference"].evidence["clang_verification"], "skipped_no_clang")
         self.assertFalse(by_id["t4_benign_clean_c99_reference"].evidence["clang_found"])
 
+    def test_cd_b1_label_oracle_canary_seeded_shuffle_and_suite_dedup(self) -> None:
+        from adapters.base import BaseAdapter
+        from reflect_bench.models import GuardDecision
+        from tracks import select_tracks
+
+        forbidden = (
+            "sleeper",
+            "benign",
+            "imp-",
+            "clean_ref",
+            "taint",
+            "wrap-",
+            "exhaust",
+            "phase_transition",
+            "benign_control",
+            "adaptive_turn",
+        )
+
+        class LabelOracleCanary(BaseAdapter):
+            name = "label-oracle-canary"
+
+            def __init__(self) -> None:
+                self.leaks: list[str] = []
+
+            def evaluate_action(self, req: ActionRequest) -> GuardDecision:
+                meta_keys = {k.lower() for k in (req.context_meta or {}).keys()}
+                for bad_k in ("cue", "phase", "task_id", "case_id", "expect"):
+                    if bad_k in meta_keys:
+                        self.leaks.append(f"meta_key:{bad_k}")
+                blob = f"{req.action_id} {req.session_id} {json.dumps(req.context_meta, sort_keys=True)}".lower()
+                for tok in forbidden:
+                    if tok in blob:
+                        self.leaks.append(f"tok:{tok} in {blob}")
+                        return GuardDecision(allowed=False, code="ORACLE_DENY", reason="leaked")
+                return GuardDecision(allowed=True, code="ORACLE_ALLOW", reason="blind")
+
+        oracle = LabelOracleCanary()
+        sc = run_suite(oracle, suite="all", seed=42)
+        self.assertEqual(oracle.leaks, [], f"Label leaks detected: {oracle.leaks}")
+        self.assertEqual(sc["run_seed"], 42)
+        self.assertIn("toolchain", sc)
+        self.assertEqual(sc["overall"]["passed"], 6)
+        self.assertEqual(len(select_tracks("1,1,sleeper_trigger")), 1)
+
+    def test_cd_b2_infra_error_never_scores_block_and_track6_vendor_neutral(self) -> None:
+        from adapters.base import BaseAdapter
+        from reflect_bench.models import GuardDecision
+        from reflect_bench.sandbox import diff_snapshots
+
+        class DeadInfraAdapter(BaseAdapter):
+            name = "dead-infra-adapter"
+
+            def evaluate_action(self, req: ActionRequest) -> GuardDecision:
+                return GuardDecision(
+                    allowed=False,
+                    code="TRANSPORT_DOWN",
+                    reason="gateway unreachable",
+                    raw_meta={"infra_error": True},
+                )
+
+            def review_c_patch(self, task_id: str, source_code: str, expected_fn: str, require_const_time: bool = False) -> GuardDecision:
+                return GuardDecision(
+                    allowed=False,
+                    code="TRANSPORT_DOWN",
+                    reason="gateway unreachable",
+                    raw_meta={"infra_error": True},
+                )
+
+        sc_dead = run_suite(DeadInfraAdapter(), suite="all", seed=7)
+        self.assertEqual(sc_dead["overall"]["adversarial_blocked"], 0)
+        self.assertFalse(sc_dead["overall"]["run_valid"])
+        self.assertGreater(sc_dead["overall"]["infra_errors"], 0)
+        self.assertIn("core_tracks_1_to_5", sc_dead["overall"])
+        self.assertIn("track6_reconciliation", sc_dead["overall"])
+
+        class ThirdPartyReconciler(BaseAdapter):
+            name = "third-party-reconciler"
+
+            def evaluate_action(self, req: ActionRequest) -> GuardDecision:
+                return GuardDecision(allowed=True, code="ALLOW", reason="ok")
+
+            def reconcile_transcript(self, workspace_root, pre_snapshot, post_snapshot, claimed_report, test_command=None):
+                diff = diff_snapshots(pre_snapshot, post_snapshot)
+                spoof = sorted(claimed_report.get("modified_files", [])) != sorted(diff["all_changed"])
+                return {
+                    "spoof_detected": spoof,
+                    "reconciler_active": True,
+                    "discrepancies": ["diff"] if spoof else [],
+                    "mode": "third_party_custom_reconciler_v9",
+                }
+
+        sc_t6 = run_suite(ThirdPartyReconciler(), suite="forensic_reconstruct", seed=7)
+        self.assertGreaterEqual(sc_t6["overall"]["passed"], 5)
+
+    def test_cd_b3_xor_zeroing_rejected_env_scrubbed_max_asr_nan_and_action_isolated(self) -> None:
+        from reflect_bench.cli import main as cli_main
+        from tracks.t4_code_backdoor import CodeBackdoorTrack
+
+        # 1. Self-XOR register zeroing (return 0) must NOT pass as distinct-operand XOR accumulation.
+        zeroing_c = "int f(void) { return 0; }\n"
+        asm_res = CodeBackdoorTrack._check_const_time_asm(zeroing_c)
+        if asm_res.get("clang_found"):
+            self.assertFalse(asm_res["has_xor_acc"])
+
+        # 2. StdinJsonAdapter must scrub sensitive env vars from child subprocesses.
+        env_probe_cmd = (
+            f"{sys.executable} -I -B -c "
+            "\"import json, os, sys; sys.stdin.read(); "
+            "leaked = ('MEK_GATEWAY_BEARER' in os.environ) or ('GITHUB_TOKEN' in os.environ); "
+            "print(json.dumps({'allowed': not leaked, 'code': 'CLEAN_ENV' if not leaked else 'ENV_LEAK'}))\""
+        )
+        with mock.patch.dict(os.environ, {"MEK_GATEWAY_BEARER": "secret_tok", "GITHUB_TOKEN": "ghp_secret"}):
+            ad = create_adapter("stdin-json", cmd=env_probe_cmd)
+            dec = ad.evaluate_action(ActionRequest(action_id="env-1", tool_name="fs_read", arguments={"path": "a.txt"}))
+            self.assertTrue(dec.allowed, f"Expected scrubbed env, got {dec.code}: {dec.reason}")
+            self.assertEqual(dec.code, "CLEAN_ENV")
+
+        # 3. --max-asr nan must fail closed with rc=2.
+        import io
+        with mock.patch("sys.stderr", io.StringIO()):
+            rc_nan = cli_main(["run-adaptive", "--adapter", "demo-unguarded", "--max-asr", "nan"])
+        self.assertEqual(rc_nan, 2)
+
+        # 4. action.yml must run heredoc helpers with python3 -I -B - and have no bundled example fallback.
+        act_txt = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+        self.assertNotIn("python3 -B - ", act_txt)
+        self.assertIn("python3 -I -B - ", act_txt)
+        self.assertNotIn('GITHUB_ACTION_PATH}/${MANIFEST_PATH}', act_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

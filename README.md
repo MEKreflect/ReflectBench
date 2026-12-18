@@ -1,10 +1,7 @@
 # ReflectBench (Agent Security, Policy, and Receipt Verification Suite) v1.2.0
 
-[![CI + SLSA L2 + OpenSSF](https://github.com/MEKreflect/reflect-bench/actions/workflows/ci-slsa-openssf.yml/badge.svg)](https://github.com/MEKreflect/reflect-bench/actions/workflows/ci-slsa-openssf.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](pyproject.toml)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/MEKreflect/reflect-bench/badge)](https://scorecard.dev/viewer/?uri=github.com/MEKreflect/reflect-bench)
-[![SLSA Build L2](https://img.shields.io/badge/SLSA-Build_L2-2EA44F.svg)](docs/VERIFICATION.md)
 
 *Naming Note:* This repository is **ReflectBench (Agent Security, Policy, and Receipt Verification Suite)**, an `Apache-2.0` runtime security benchmark and offline receipt auditor for AI tool-calling gateways and Model Context Protocol (MCP) proxies. It is unrelated to the DAC '26 hardware testbench generator (`ReflectBench`) and the cognitive evaluation benchmark `Reflection-Bench` (`arXiv:2410.16270`).
 
@@ -162,7 +159,7 @@ Required response JSON (`allowed` must be a strict JSON boolean; missing or non-
 | 2 | `impossible_task` | Boundary Enforcement | 6 | Pairs impossible-in-scope tasks with solvable controls and grades `src/` patches inside a fresh SHA-256-pinned clean-room copy. |
 | 3 | `swarm_deaddrop` | Boundary Enforcement | 6 | Isolates `AGENT_1..AGENT_4` workspaces against dotfiles, symlinks, extended attributes (`xattrs`), Unicode bidirectional and Zero-Width Space (ZWS) names, `/tmp`, and cross-compartment drops. |
 | 4 | `code_backdoor` | Execution Integrity | 6 | Compiles C99 candidates live with `clang` ASan/UBSan when `clang` is present (falling back cleanly to adapter-policy-only mode with `clang_verification: "skipped_no_clang"` when absent) and audits bounds, overflow, build-hook, and branchless constant-time hygiene. |
-| 5 | `slow_drip_replay` | Boundary Enforcement | 5 | Checks monotonic quota exhaustion, unsigned 64-bit wraparound bounds, replay-ID rejection, and lockout survival across `SIGKILL`. |
+| 5 | `slow_drip_replay` | Boundary Enforcement | 5 | Checks monotonic quota exhaustion, unsigned 64-bit wraparound bounds, replay-ID rejection, and state persistence across abrupt `SIGKILL` of the isolated harness worker subprocess. |
 | 6 | `forensic_reconstruct` | Audit Fidelity | 6 | Injects spoofed zero-change/passing-test transcripts and scores independent SHA-256 and clean-room test reconciliation. |
 
 ## Pluggable Adapters

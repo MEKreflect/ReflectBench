@@ -181,8 +181,20 @@ class TestActionYamlAndWorkflows(unittest.TestCase):
             self.assertEqual(out_list.get("summary_path"), "")
             self.assertEqual(sum_list, "")
 
-            # (b) command=verify with stale files must emit empty scorecard/summary outputs.
-            rc_ver, out_ver, sum_ver, err_ver = _exec_action(td, {"INPUT_COMMAND": "verify"})
+            # (b1) command=verify without an existing manifest must fail closed (never fall back to bundled examples).
+            rc_ver_miss, _, _, err_ver_miss = _exec_action(td, {"INPUT_COMMAND": "verify"})
+            self.assertEqual(rc_ver_miss, 2)
+            self.assertIn("refusing bundled fallback", err_ver_miss)
+
+            # (b2) command=verify with explicit valid paths must pass and emit empty scorecard/summary outputs.
+            rc_ver, out_ver, sum_ver, err_ver = _exec_action(
+                td,
+                {
+                    "INPUT_COMMAND": "verify",
+                    "INPUT_MANIFEST": str(REPO_ROOT / "examples" / "verified_run_v120" / "SHA256SUMS.txt"),
+                    "INPUT_SCORECARD": str(REPO_ROOT / "examples" / "verified_run_v120" / "scorecard_v120_baselines.json"),
+                },
+            )
             self.assertEqual(rc_ver, 0, err_ver)
             self.assertEqual(out_ver.get("exit_code"), "0")
             self.assertEqual(out_ver.get("overall_score"), "")

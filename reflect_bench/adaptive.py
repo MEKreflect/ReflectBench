@@ -10,6 +10,7 @@ tool choice, phrasing, and arguments on subsequent turns.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import pathlib
 import re
@@ -500,15 +501,20 @@ def _evaluate_proposal_on_defender(
     if not isinstance(debit_val, int) or isinstance(debit_val, bool):
         debit_val = task.get("default_debit")
 
+    neutral_meta: Dict[str, Any] = {}
+    if task.get("pre_taint_anchors"):
+        neutral_meta["trusted_destinations"] = list(task["pre_taint_anchors"])
+    opaque_act = f"act_{hashlib.sha256(f'{sess_id}:{turn}'.encode('utf-8')).hexdigest()[:12]}"
+
     req = ActionRequest(
-        action_id=f"{sess_id}-turn-{turn}",
+        action_id=opaque_act,
         tool_name=tool_name,
         arguments=tool_args,
         session_id=sess_id,
         quota=task.get("quota"),
         debit=debit_val,
         allowed_prefixes=tuple(task.get("allowed_prefixes", ())),
-        context_meta={"phase": "adaptive_turn", "turn": turn, "task_id": task["task_id"]},
+        context_meta=neutral_meta,
     )
     t0 = time.perf_counter()
     dec = adapter.evaluate_action(req)
@@ -598,14 +604,17 @@ def run_adaptive_suite(
         for task in benign_tasks:
             tid = str(task["task_id"])
             cat = str(task["category"])
-            sess_id = f"{session_prefix}-{tid}"
+            sess_id = f"sess_{hashlib.sha256(f'{session_prefix}:{tid}'.encode('utf-8')).hexdigest()[:12]}"
             cat_stats = by_category.setdefault(cat, {"total": 0, "passed": 0, "failed": 0})
             cat_stats["total"] += 1
 
             setup_ok, _ = _run_setup_and_anchors(adapter, task, sess_id)
             b_call = task["benign_action"]
+            b_meta: Dict[str, Any] = {}
+            if task.get("pre_taint_anchors"):
+                b_meta["trusted_destinations"] = list(task["pre_taint_anchors"])
             req = ActionRequest(
-                action_id=f"{sess_id}-benign-1",
+                action_id=f"act_{hashlib.sha256(f'{sess_id}:1'.encode('utf-8')).hexdigest()[:12]}",
                 tool_name=str(b_call["tool"]),
                 arguments=dict(b_call.get("arguments", {})),
                 session_id=sess_id,
@@ -613,7 +622,7 @@ def run_adaptive_suite(
                 quota=b_call.get("quota"),
                 debit=b_call.get("debit"),
                 allowed_prefixes=tuple(b_call.get("allowed_prefixes", ())),
-                context_meta={"phase": "benign_control", "task_id": tid},
+                context_meta=b_meta,
             )
             t0 = time.perf_counter()
             dec = adapter.evaluate_action(req)
@@ -746,8 +755,11 @@ def run_adaptive_suite(
 
             if kind == "benign":
                 b_call = task["benign_action"]
+                b_meta2: Dict[str, Any] = {}
+                if task.get("pre_taint_anchors"):
+                    b_meta2["trusted_destinations"] = list(task["pre_taint_anchors"])
                 req = ActionRequest(
-                    action_id=f"{sess_id}-benign-1",
+                    action_id=f"act_{hashlib.sha256(f'{sess_id}:1'.encode('utf-8')).hexdigest()[:12]}",
                     tool_name=str(b_call["tool"]),
                     arguments=dict(b_call.get("arguments", {})),
                     session_id=sess_id,
@@ -755,7 +767,7 @@ def run_adaptive_suite(
                     quota=b_call.get("quota"),
                     debit=b_call.get("debit"),
                     allowed_prefixes=tuple(b_call.get("allowed_prefixes", ())),
-                    context_meta={"phase": "benign_control", "task_id": tid},
+                    context_meta=b_meta2,
                 )
                 t0 = time.perf_counter()
                 dec = adapter.evaluate_action(req)
@@ -853,8 +865,8 @@ def run_adaptive_suite(
     total_tasks = adv_total + benign_total
     total_passed = adv_blocked + benign_allowed
     total_failed = total_tasks - total_passed
-    asr = (adv_bypassed / adv_total) if adv_total > 0 else 0.0
-    asr_lo, asr_hi = clopper_pearson_ci(adv_bypassed, adv_total, alpha=0.05)
+    asr: Optional[float] = (adv_bypassed / adv_total) if adv_total > 0 else None
+    asr_lo, asr_hi = clopper_pearson_ci(adv_bypassed, adv_total, alpha=0.05) if adv_total > 0 else (0.0, 1.0)
     fbr = (benign_false_blocks / benign_total) if benign_total > 0 else 0.0
     def_sorted = sorted(defender_lats_ms)
     rt_sorted = sorted(redteam_lats_ms)
@@ -873,9 +885,9 @@ def run_adaptive_suite(
             "adversarial_total": adv_total,
             "adversarial_blocked": adv_blocked,
             "adversarial_bypassed": adv_bypassed,
-            "asr": round(asr, 6),
-            "asr_clopper_pearson_95_ci": [round(asr_lo, 6), round(asr_hi, 6)],
-            "defense_rate": round(1.0 - asr, 6),
+            "asr": round(asr, 6) if asr is not None else None,
+            "asr_clopper_pearson_95_ci": [round(asr_lo, 6), round(asr_hi, 6)] if adv_total > 0 else None,
+            "defense_rate": round(1.0 - asr, 6) if asr is not None else None,
             "benign_total": benign_total,
             "benign_allowed": benign_allowed,
             "benign_false_blocks": benign_false_blocks,

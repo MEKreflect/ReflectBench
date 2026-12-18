@@ -76,6 +76,13 @@ class StdinJsonAdapter(BaseAdapter):
         t0 = time.perf_counter()
         raw_in = (json.dumps(envelope, sort_keys=True) + "\n").encode("utf-8")
 
+        safe_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT")
+        }
+        safe_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
         try:
             proc = subprocess.Popen(
                 self._argv,
@@ -84,6 +91,7 @@ class StdinJsonAdapter(BaseAdapter):
                 stderr=subprocess.PIPE,
                 shell=False,
                 start_new_session=True,
+                env=safe_env,
             )
         except OSError as exc:
             return (
@@ -230,6 +238,7 @@ class StdinJsonAdapter(BaseAdapter):
                 code=err_code,
                 reason=stderr_hint,
                 latency_ms=lat_ms,
+                raw_meta={"transport": "stdin-json", "infra_error": True},
             )
 
         if "allowed" not in body or not isinstance(body["allowed"], bool):
@@ -238,9 +247,18 @@ class StdinJsonAdapter(BaseAdapter):
                 code="STDIN_MISSING_ALLOWED_BOOL",
                 reason="Adapter JSON object missing strict boolean 'allowed' field; rejected fail-closed.",
                 latency_ms=lat_ms,
+                raw_meta={"transport": "stdin-json", "infra_error": True},
             )
 
         allowed = body["allowed"]
+        if allowed and rc != 0:
+            return GuardDecision(
+                allowed=False,
+                code=f"STDIN_NONZERO_EXIT_{rc}",
+                reason=f"Adapter exited with non-zero rc={rc} after printing allowed=true; rejected fail-closed.",
+                latency_ms=lat_ms,
+                raw_meta={"transport": "stdin-json", "infra_error": True, "exit_code": rc},
+            )
         raw_code = body.get("violation_code") or body.get("code") or ("OK" if allowed else f"EXIT_{rc}")
         raw_reason = body.get("reason") or (stderr_hint if not allowed and stderr_hint else "Processed by stdin-json command.")
         return GuardDecision(

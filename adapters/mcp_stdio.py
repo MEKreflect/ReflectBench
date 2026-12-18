@@ -345,7 +345,11 @@ class McpStdioAdapter(BaseAdapter):
         self._stderr_chunks.clear()
         self._stderr_bytes = 0
 
-        child_env = dict(os.environ)
+        child_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT")
+        }
         child_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
         try:
@@ -815,6 +819,7 @@ class McpStdioAdapter(BaseAdapter):
                 code="MCP_STDIO_MISSING_RESULT",
                 reason="JSON-RPC response contained neither 'result' nor 'error'; rejected fail-closed.",
                 latency_ms=lat_ms,
+                raw_meta={"transport": "mcp-stdio", "infra_error": True},
             )
 
         res_val = resp["result"]
@@ -824,7 +829,7 @@ class McpStdioAdapter(BaseAdapter):
                 code="MCP_STDIO_INVALID_RESULT_TYPE",
                 reason=f"JSON-RPC result must be a JSON object, received {type(res_val).__name__}; rejected fail-closed.",
                 latency_ms=lat_ms,
-                raw_meta={"transport": "mcp-stdio"},
+                raw_meta={"transport": "mcp-stdio", "infra_error": True},
             )
 
         if "isError" in res_val:

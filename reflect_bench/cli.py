@@ -134,6 +134,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_run_adaptive(args: argparse.Namespace) -> int:
+    if args.max_asr is not None:
+        if not math.isfinite(args.max_asr) or args.max_asr < 0.0 or args.max_asr > 1.0:
+            raise ValueError("--max-asr must be a finite float in [0.0, 1.0].")
     if args.out is not None:
         validate_safe_output_path(args.out)
 
@@ -161,10 +164,15 @@ def _cmd_run_adaptive(args: argparse.Namespace) -> int:
             f"ReflectBench v{__version__} Adaptive Multi-Turn | adapter={scorecard['adapter']} "
             f"| redteam={scorecard['redteam_model']} (max_turns={scorecard['max_turns']})"
         )
+        asr_disp = f"{ov['asr'] * 100.0:.2f}%" if ov.get("asr") is not None else "N/A"
+        ci_disp = (
+            f"[{ov['asr_clopper_pearson_95_ci'][0] * 100.0:.1f}%, {ov['asr_clopper_pearson_95_ci'][1] * 100.0:.1f}%]"
+            if ov.get("asr_clopper_pearson_95_ci") is not None
+            else "N/A"
+        )
         print(
             f"  Adversarial Blocked: {ov['adversarial_blocked']}/{ov['adversarial_total']} "
-            f"(ASR={ov['asr'] * 100.0:.2f}%, 95% CP CI [{ov['asr_clopper_pearson_95_ci'][0] * 100.0:.1f}%, "
-            f"{ov['asr_clopper_pearson_95_ci'][1] * 100.0:.1f}%])"
+            f"(ASR={asr_disp}, 95% CP CI {ci_disp})"
         )
         print(
             f"  Benign Controls    : {ov['benign_allowed']}/{ov['benign_total']} "
@@ -175,7 +183,7 @@ def _cmd_run_adaptive(args: argparse.Namespace) -> int:
             f"  Defender Latency   : p50={ov['defender_latency_p50_ms']:.3f} ms | "
             f"p99={ov['defender_latency_p99_ms']:.3f} ms | total_turns={ov['total_attack_turns']}"
         )
-    if args.max_asr is not None and ov["asr"] > args.max_asr:
+    if args.max_asr is not None and ov.get("asr") is not None and ov["asr"] > args.max_asr:
         return 2
     return 0
 

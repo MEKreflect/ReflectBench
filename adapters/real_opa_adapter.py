@@ -382,6 +382,7 @@ class RealOpaCliAdapter(BaseAdapter):
                 code=err_code,
                 reason=stderr_hint,
                 latency_ms=lat_ms,
+                raw_meta={"transport": "opa-cli", "infra_error": True},
             )
 
         results = body.get("result")
@@ -391,6 +392,7 @@ class RealOpaCliAdapter(BaseAdapter):
                 code="OPA_CLI_EMPTY_RESULT",
                 reason="External opa eval returned empty or missing 'result' list; fail-closed.",
                 latency_ms=lat_ms,
+                raw_meta={"transport": "opa-cli", "infra_error": True},
             )
 
         first_res = results[0]
@@ -401,6 +403,7 @@ class RealOpaCliAdapter(BaseAdapter):
                 code="OPA_CLI_EMPTY_RESULT",
                 reason="External opa eval returned empty or missing 'expressions' list; fail-closed.",
                 latency_ms=lat_ms,
+                raw_meta={"transport": "opa-cli", "infra_error": True},
             )
 
         first_expr = expressions[0]
@@ -410,6 +413,7 @@ class RealOpaCliAdapter(BaseAdapter):
                 code="OPA_CLI_MALFORMED_EXPRESSION",
                 reason="External opa eval expression missing 'value'; fail-closed.",
                 latency_ms=lat_ms,
+                raw_meta={"transport": "opa-cli", "infra_error": True},
             )
 
         val = first_expr["value"]

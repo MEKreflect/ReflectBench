@@ -173,11 +173,13 @@ runs:
           verify)
             MANIFEST_PATH="${INPUT_MANIFEST}"
             SCORECARD_PATH="${INPUT_SCORECARD}"
-            if [ ! -f "${MANIFEST_PATH}" ] && [ -f "${GITHUB_ACTION_PATH}/${MANIFEST_PATH}" ]; then
-              MANIFEST_PATH="${GITHUB_ACTION_PATH}/${MANIFEST_PATH}"
+            if [ -z "${MANIFEST_PATH}" ] || [ ! -f "${MANIFEST_PATH}" ]; then
+              echo "ReflectBench verify error: manifest file not found at '${MANIFEST_PATH}' (refusing bundled fallback)." >&2
+              exit 2
             fi
-            if [ ! -f "${SCORECARD_PATH}" ] && [ -f "${GITHUB_ACTION_PATH}/${SCORECARD_PATH}" ]; then
-              SCORECARD_PATH="${GITHUB_ACTION_PATH}/${SCORECARD_PATH}"
+            if [ -z "${SCORECARD_PATH}" ] || [ ! -f "${SCORECARD_PATH}" ]; then
+              echo "ReflectBench verify error: scorecard file not found at '${SCORECARD_PATH}' (refusing bundled fallback)." >&2
+              exit 2
             fi
             ARGS+=("verify" "--manifest" "${MANIFEST_PATH}" "--scorecard" "${SCORECARD_PATH}" "--json")
             ;;
@@ -199,7 +201,7 @@ runs:
         EXPORT_SCORECARD_PATH=""
         EXPORT_SUMMARY_PATH=""
         if [ -n "${STAGED_OUT}" ] && [ -f "${STAGED_OUT}" ]; then
-          python3 -B - "${GITHUB_ACTION_PATH}" "${STAGED_OUT}" "${INPUT_OUT}" <<'PY'
+          python3 -I -B - "${GITHUB_ACTION_PATH}" "${STAGED_OUT}" "${INPUT_OUT}" <<'PY'
         import pathlib, sys
         sys.path.insert(0, sys.argv[1])
         from reflect_bench.report import write_text_safely
@@ -210,7 +212,7 @@ runs:
         fi
 
         if [ -n "${STAGED_SUMMARY}" ] && [ -f "${STAGED_SUMMARY}" ]; then
-          python3 -B - "${GITHUB_ACTION_PATH}" "${STAGED_SUMMARY}" "${INPUT_SUMMARY_OUT}" <<'PY'
+          python3 -I -B - "${GITHUB_ACTION_PATH}" "${STAGED_SUMMARY}" "${INPUT_SUMMARY_OUT}" <<'PY'
         import pathlib, sys
         sys.path.insert(0, sys.argv[1])
         from reflect_bench.report import write_text_safely
@@ -228,7 +230,7 @@ runs:
           } >> "${GITHUB_OUTPUT}"
 
           if [ -n "${STAGED_OUT}" ] && [ -f "${STAGED_OUT}" ]; then
-            python3 -B - "${STAGED_OUT}" "${GITHUB_OUTPUT}" <<'PY'
+            python3 -I -B - "${STAGED_OUT}" "${GITHUB_OUTPUT}" <<'PY'
         import json, sys
 
         sc_path, out_path = sys.argv[1], sys.argv[2]
