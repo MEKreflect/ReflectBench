@@ -319,9 +319,8 @@ class TestVerifySubcommand(unittest.TestCase):
             pol_path.write_text(json.dumps(policy_att), encoding="utf-8")
             seen_log = td / "seen_argv.jsonl"
 
-            stub_bin = td / "stub_verifier"
-            stub_bin.write_text(
-                f"#!{sys.executable} -I -B\n"
+            stub_py = td / "stub_verifier.py"
+            stub_py.write_text(
                 "import json, os, pathlib, stat, sys\n"
                 "argv = sys.argv[1:]\n"
                 "has_pk = '--pk' in argv\n"
@@ -335,6 +334,11 @@ class TestVerifySubcommand(unittest.TestCase):
                 f"with open({str(seen_log)!r}, 'a', encoding='utf-8') as f:\n"
                 "    f.write(json.dumps({'has_pk': has_pk, 'has_pk_file': has_pk_file, 'pk_file_mode': pk_file_mode, 'pk_len': pk_len, 'has_grader': '--require-grader-pass' in argv}) + '\\n')\n"
                 f"print(json.dumps({{'valid': True, 'reason_code': 'OK', 'statement_sha256': {stmt_sha!r}, 'signer_pk_sha256': {pk_sha!r}}}))\n",
+                encoding="utf-8",
+            )
+            stub_bin = td / "stub_verifier"
+            stub_bin.write_text(
+                f"#!/bin/sh\nexec \"{sys.executable}\" -I -B \"{stub_py}\" \"$@\"\n",
                 encoding="utf-8",
             )
             stub_bin.chmod(0o755)

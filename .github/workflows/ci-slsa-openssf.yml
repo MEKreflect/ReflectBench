@@ -23,6 +23,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         python-version: ["3.9", "3.10", "3.11", "3.12"]
+        exclude:
+          # Ubuntu 26.04 (ubuntu-latest) dropped EOL Python 3.9 from actions/setup-python.
+          - os: ubuntu-latest
+            python-version: "3.9"
     env:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
@@ -126,7 +130,7 @@ jobs:
   openssf-scorecard:
     name: OpenSSF Scorecard Supply-Chain Audit
     needs: [test-matrix]
-    if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/') && github.ref == 'refs/heads/main'
+    if: github.event.repository.visibility == 'public' && github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       security-events: write
