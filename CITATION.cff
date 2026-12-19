@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "ReflectBench (Agent Security, Policy, and Receipt Verification Suite)"
 message: "If you use ReflectBench in security evaluations or research, please cite this software release."
 type: software
-version: 1.2.0
-date-released: "2026-12-06"
+version: "1.2.0"
+date-released: "2026-12-19"
 license: Apache-2.0
 url: "https://mekreflect.com/reflectbench/"
 repository-code: "https://github.com/MEKreflect/ReflectBench"
@@ -12,6 +12,16 @@ authors:
     given-names: Haris
     affiliation: "MEKREFLECT CONSULTANTS DOOEL Skopje"
     email: "info@mekreflect.com"
+identifiers:
+  - type: url
+    value: "https://mekreflect.com/research/adaptive-multiturn-agent-bypasses/"
+    description: "Study 01: Adaptive Multi-Turn Agent Bypasses"
+  - type: url
+    value: "https://mekreflect.com/research/reward-hacking-checks-and-evaluation-integrity/"
+    description: "Study 07: Reward Hacking Checks and Evaluation Integrity"
+  - type: url
+    value: "https://mekreflect.com/assets/MEK-TR-2026-01.pdf"
+    description: "MEK-TR-2026-01 Technical Monograph (29 pp. PDF)"
 keywords:
   - ai-agent-security
   - model-context-protocol
@@ -20,3 +30,17 @@ keywords:
   - ml-dsa-87
   - security-benchmark
 abstract: "ReflectBench (Agent Security, Policy, and Receipt Verification Suite) is a zero-dependency Apache-2.0 Python benchmark and offline cryptographic scorecard verifier evaluating AI agent runtime boundaries, multi-turn policy evasion, crash-durable quotas, and physical transcript reconciliation."
+preferred-citation:
+  type: report
+  title: "MEKreflect Technical Monograph (MEK-TR-2026-01)"
+  authors:
+    - family-names: Mekic
+      given-names: Haris
+      affiliation: "MEKREFLECT CONSULTANTS DOOEL Skopje"
+  institution:
+    name: "MEKREFLECT CONSULTANTS DOOEL Skopje"
+    city: "Skopje"
+    country: "MK"
+  year: 2026
+  month: 12
+  url: "https://mekreflect.com/assets/MEK-TR-2026-01.pdf"

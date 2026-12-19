@@ -5,7 +5,7 @@
 
 *Naming Note:* This repository is **ReflectBench (Agent Security, Policy, and Receipt Verification Suite)**, an `Apache-2.0` runtime security benchmark and offline receipt auditor for AI tool-calling gateways and Model Context Protocol (MCP) proxies. It is unrelated to the DAC '26 hardware testbench generator (`ReflectBench`) and the cognitive evaluation benchmark `Reflection-Bench` (`arXiv:2410.16270`).
 
-*Packaging Note:* During local staging, this `ReflectBench v1.2.0` working tree may appear under the folder name `reflect_bench_v110_stage`. The package itself is **`ReflectBench v1.2.0`** (`pyproject.toml`, `bin/reflect-bench --version`, and `SHA256SUMS.txt` are all pinned to `1.2.0`) and publishes under the clean repository name **`reflect-bench`** (`v1.2.0`).
+*Packaging Note:* During local staging, this `ReflectBench v1.2.0` working tree may appear under the folder name `reflect_bench_v110_stage`. The package itself is **`ReflectBench v1.2.0`** (`pyproject.toml`, `bin/reflect-bench --version`, and `SHA256SUMS.txt` are all pinned to `1.2.0`) and publishes under the GitHub repository **`MEKreflect/ReflectBench`** (`v1.2.0`, CLI command `reflect-bench`).
 
 Clean-room, zero-signup, `Apache-2.0` open-source benchmark and offline verification harness for evaluating AI agent runtime boundaries, adaptive multi-turn attack resilience, execution integrity, multi-agent isolation, C99 sanitizer hygiene, crash-durable quota persistence, and forensic transcript reconciliation.
 
