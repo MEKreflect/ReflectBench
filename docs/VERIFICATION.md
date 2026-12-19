@@ -89,7 +89,7 @@ Release archives built by [.github/workflows/ci-slsa-openssf.yml](../.github/wor
 ```bash
 # Step 1: Download the tagged release tarball, checksum, Sigstore bundle, and provenance bundle
 gh release download v1.2.0 \
-  --repo "MEKreflect/reflect-bench" \
+  --repo "MEKreflect/ReflectBench" \
   --dir dist \
   --pattern "reflect-bench-1.2.0.tar.gz*"
 
@@ -98,8 +98,8 @@ gh release download v1.2.0 \
 
 # Step 3: Verify GitHub Native Build Provenance (SLSA Build Level 2, exact workflow & OIDC issuer)
 gh attestation verify dist/reflect-bench-1.2.0.tar.gz \
-  --repo "MEKreflect/reflect-bench" \
-  --signer-workflow "MEKreflect/reflect-bench/.github/workflows/ci-slsa-openssf.yml" \
+  --repo "MEKreflect/ReflectBench" \
+  --signer-workflow "MEKreflect/ReflectBench/.github/workflows/ci-slsa-openssf.yml" \
   --source-ref "refs/tags/v1.2.0" \
   --cert-oidc-issuer "https://token.actions.githubusercontent.com" \
   --deny-self-hosted-runners \
@@ -109,7 +109,7 @@ gh attestation verify dist/reflect-bench-1.2.0.tar.gz \
 # Step 4: Cross-verify keyless Sigstore Cosign bundle against Rekor transparency log
 cosign verify-blob dist/reflect-bench-1.2.0.tar.gz \
   --bundle dist/reflect-bench-1.2.0.tar.gz.sigstore.json \
-  --certificate-identity-regexp "^https://github\\.com/MEKreflect/reflect-bench/\\.github/workflows/ci-slsa-openssf\\.yml@refs/tags/v1\\.2\\.0$" \
+  --certificate-identity-regexp "^https://github\\.com/MEKreflect/ReflectBench/\\.github/workflows/ci-slsa-openssf\\.yml@refs/tags/v1\\.2\\.0$" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
 ```
 
@@ -120,7 +120,7 @@ Store downloaded attestation bundles in a dedicated `attest/` directory separate
 ```bash
 # On an internet-connected staging host:
 mkdir -p attest
-(cd attest && gh attestation download ../dist/reflect-bench-1.2.0.tar.gz --repo "MEKreflect/reflect-bench")
+(cd attest && gh attestation download ../dist/reflect-bench-1.2.0.tar.gz --repo "MEKreflect/ReflectBench")
 gh attestation trusted-root > trusted_root.jsonl
 
 # Transfer dist/, attest/, and trusted_root.jsonl to the air-gapped host, then verify offline:
@@ -128,8 +128,8 @@ ATTEST_BUNDLE=$(ls attest/*.jsonl | head -n 1)
 gh attestation verify dist/reflect-bench-1.2.0.tar.gz \
   --bundle "${ATTEST_BUNDLE}" \
   --custom-trusted-root trusted_root.jsonl \
-  --repo "MEKreflect/reflect-bench" \
-  --signer-workflow "MEKreflect/reflect-bench/.github/workflows/ci-slsa-openssf.yml" \
+  --repo "MEKreflect/ReflectBench" \
+  --signer-workflow "MEKreflect/ReflectBench/.github/workflows/ci-slsa-openssf.yml" \
   --source-ref "refs/tags/v1.2.0" \
   --cert-oidc-issuer "https://token.actions.githubusercontent.com" \
   --deny-self-hosted-runners \

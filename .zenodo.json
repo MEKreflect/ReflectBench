@@ -26,7 +26,7 @@
       "scheme": "url"
     },
     {
-      "identifier": "https://github.com/MEKreflect/reflect-bench",
+      "identifier": "https://github.com/MEKreflect/ReflectBench",
       "relation": "isSupplementTo",
       "scheme": "url"
     }

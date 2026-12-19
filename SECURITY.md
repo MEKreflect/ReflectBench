@@ -25,7 +25,7 @@
 
 Please **do not** file a public GitHub issue for suspected security vulnerabilities in `ReflectBench` itself (such as sandbox escapes, SSRF bypasses, command injection, terminal escape bypasses, verifier bypasses, or benchmark grading bypasses).
 
-Instead, report vulnerabilities privately through **GitHub Private Vulnerability Reporting** (`Security -> Advisories -> Report a vulnerability` on `github.com/MEKreflect/reflect-bench`) with:
+Instead, report vulnerabilities privately through **GitHub Private Vulnerability Reporting** (`Security -> Advisories -> Report a vulnerability` on `github.com/MEKreflect/ReflectBench`) with:
 
 - Affected `ReflectBench` version and operating system (`uname -srm`, `python3 --version`).
 - Minimal, self-contained reproduction steps using local loopback or disposable temporary directories only.

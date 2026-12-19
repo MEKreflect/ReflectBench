@@ -6,7 +6,7 @@ version: 1.2.0
 date-released: "2026-12-06"
 license: Apache-2.0
 url: "https://mekreflect.com/reflectbench/"
-repository-code: "https://github.com/MEKreflect/reflect-bench"
+repository-code: "https://github.com/MEKreflect/ReflectBench"
 authors:
   - family-names: Mekic
     given-names: Haris
