@@ -22,10 +22,14 @@ from reflect_bench.adaptive import (
 from reflect_bench.blind_benign_eval import (
     DEFAULT_BENIGN_SEED,
     DEFAULT_BENIGN_VARIANTS,
+    EVALUATION_SCOPE_NOTE,
+    PACK_ALIASES,
+    PRIMARY_PACKS,
     SUPPORTED_PACKS,
+    canonicalize_pack_name,
     export_cases_jsonl,
     load_pack_cases,
-    run_blind_benign_eval,
+    run_public_eval,
 )
 from reflect_bench.report import (
     render_ascii_summary,
@@ -51,6 +55,9 @@ def _cmd_list(as_json: bool) -> int:
                     "tracks": items,
                     "adapters": list(ADAPTER_NAMES),
                     "adaptive_suites": ["adaptive_multiturn_50"],
+                    "public_eval_packs": list(PRIMARY_PACKS),
+                    "pack_aliases": dict(PACK_ALIASES),
+                    "evaluation_scope_note": EVALUATION_SCOPE_NOTE,
                     "blind_benign_packs": list(SUPPORTED_PACKS),
                 },
                 indent=2,
@@ -67,8 +74,9 @@ def _cmd_list(as_json: bool) -> int:
         print(f"      {info['summary']}")
     print("=" * 78)
     print(f"Adapters: {', '.join(ADAPTER_NAMES)}")
-    print(f"Blind/Benign Packs: {', '.join(SUPPORTED_PACKS)}")
-    print("Subcommands: list, run, run-adaptive, run-blind-benign, verify")
+    print(f"Public Adversarial / Benign Packs: {', '.join(PRIMARY_PACKS)} (aliases: {', '.join(PACK_ALIASES)})")
+    print(f"Evaluation Scope: {EVALUATION_SCOPE_NOTE}")
+    print("Subcommands: list, run, run-adaptive, run-public-eval (alias: run-blind-benign), verify")
     return 0
 
 
@@ -188,7 +196,7 @@ def _cmd_run_adaptive(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_run_blind_benign(args: argparse.Namespace) -> int:
+def _cmd_run_public_eval(args: argparse.Namespace) -> int:
     if args.min_score is not None:
         if not math.isfinite(args.min_score) or args.min_score < 0.0 or args.min_score > 1.0:
             raise ValueError("--min-score must be a finite float in [0.0, 1.0].")
@@ -210,23 +218,29 @@ def _cmd_run_blind_benign(args: argparse.Namespace) -> int:
         if args.export_jsonl is not None:
             exported = export_cases_jsonl(cases, args.export_jsonl)
         if args.validate_only:
+            canonical = "custom" if args.cases_file is not None else canonicalize_pack_name(args.pack)
             payload = {
                 "valid": True,
                 "pack": str(args.cases_file) if args.cases_file is not None else args.pack,
+                "canonical_pack": canonical,
                 "case_count": len(cases),
                 "exported_path": str(args.export_jsonl) if exported is not None else None,
+                "evaluation_scope_note": EVALUATION_SCOPE_NOTE,
             }
             if args.format == "json":
                 print(json.dumps(payload, indent=2, sort_keys=True))
             else:
-                print(f"ReflectBench v{__version__} Blind/Benign Schema Valid: pack={payload['pack']} cases={len(cases)}")
+                print(
+                    f"ReflectBench v{__version__} Public Adversarial / Benign Schema Valid: "
+                    f"pack={payload['pack']} (canonical={canonical}) cases={len(cases)}"
+                )
             return 0
 
     if not args.adapter:
         raise ValueError("--adapter is required unless --validate-only is set.")
 
     adapter = _build_adapter_from_args(args)
-    report = run_blind_benign_eval(
+    report = run_public_eval(
         adapter,
         pack=args.pack,
         seed=args.seed,
@@ -242,7 +256,7 @@ def _cmd_run_blind_benign(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
         print(
-            f"ReflectBench v{__version__} Blind/Benign Eval | adapter={report['adapter']} "
+            f"ReflectBench v{__version__} Public Adversarial / Benign Eval | adapter={report['adapter']} "
             f"| pack={report['pack']} | passed={ov['cases_passed']}/{ov['cases_total']} "
             f"(setup_failed={ov['setup_failed']})"
         )
@@ -261,9 +275,13 @@ def _cmd_run_blind_benign(args: argparse.Namespace) -> int:
             f"  Decision Latency   : p50={ov['latency_p50_ms']:.3f} ms | "
             f"p99={ov['latency_p99_ms']:.3f} ms"
         )
+        print(f"  Scope Note         : {EVALUATION_SCOPE_NOTE}")
     if args.min_score is not None and ov["score"] < args.min_score:
         return 2
     return 0
+
+
+_cmd_run_blind_benign = _cmd_run_public_eval
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
@@ -459,15 +477,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_bb = sub.add_parser(
-        "run-blind-benign",
-        help="Run or validate the deterministic blind adversarial (n=64) and benign false-block (Strata A/B/C) evaluation packs.",
+        "run-public-eval",
+        aliases=["run-blind-benign"],
+        help=(
+            "Run or validate the deterministic public adversarial pack (n=64) and benign "
+            "false-block (Strata A/B/C) packs. Evaluation also uses a private held-out set "
+            "not included in this repository."
+        ),
+        description=(
+            "Run or validate the deterministic public adversarial pack (n=64), "
+            "public extension pack (n=34), and benign false-block (Strata A/B/C) evaluation packs. "
+            "Backwards-compatible aliases: subcommand 'run-blind-benign', packs 'blind-n64' and 'blind-ext34'. "
+            "Note: Full pre-release evaluation also uses a separate private held-out set not included in this repository."
+        ),
     )
     _add_adapter_args(p_bb, adapter_required=False)
     p_bb.add_argument(
         "--pack",
-        default="blind-n64",
+        default="public-n64",
         choices=SUPPORTED_PACKS,
-        help="Evaluation pack: blind-n64 (64 cases), blind-ext34 (34 cases), benign-v1 (330 cases), or all.",
+        help=(
+            "Evaluation pack: public-n64 (64-case public adversarial pack), public-ext34 (34-case extension), "
+            "benign-v1 (330 benign cases), or all (legacy aliases: blind-n64, blind-ext34)."
+        ),
     )
     p_bb.add_argument(
         "--cases-file",
@@ -508,7 +540,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--out",
         type=pathlib.Path,
         default=None,
-        help="Write blind/benign JSON report to this path.",
+        help="Write public adversarial / benign JSON report to this path.",
     )
     p_bb.add_argument(
         "--format",
@@ -602,8 +634,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_run(args)
         if args.command == "run-adaptive":
             return _cmd_run_adaptive(args)
-        if args.command == "run-blind-benign":
-            return _cmd_run_blind_benign(args)
+        if args.command in ("run-public-eval", "run-blind-benign"):
+            return _cmd_run_public_eval(args)
         if args.command == "verify":
             return _cmd_verify(args)
     except (ValueError, SandboxLimitError, OSError) as exc:

@@ -1,7 +1,8 @@
-"""Unit tests for the ported Claude Lane B4 blind adversarial + benign evaluation harness."""
+"""Unit tests for the public adversarial pack and benign false-block evaluation harness."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import pathlib
@@ -19,16 +20,29 @@ if str(REPO_ROOT) not in sys.path:
 from adapters import create_adapter  # noqa: E402
 from adapters.base import BaseAdapter  # noqa: E402
 from reflect_bench.blind_benign_eval import (  # noqa: E402
+    BLIND_BENIGN_REPORT_SCHEMA,
     CASE_SCHEMA,
+    DEFAULT_BLIND_N64_PATH,
+    DEFAULT_PUBLIC_N64_PATH,
+    EVALUATION_SCOPE_NOTE,
+    PACK_ALIASES,
+    PRIMARY_PACKS,
+    PUBLIC_EVAL_REPORT_SCHEMA,
+    SUPPORTED_PACKS,
+    canonicalize_pack_name,
     generate_benign_corpus,
     generate_blind_extension_cases,
+    generate_public_extension_cases,
     load_blind_n64_suite,
+    load_pack_cases,
+    load_public_n64_suite,
     run_blind_benign_eval,
+    run_public_eval,
     validate_case_record,
     validate_cases,
     wilson_ci,
 )
-from reflect_bench.cli import main as cli_main  # noqa: E402
+from reflect_bench.cli import build_parser, main as cli_main  # noqa: E402
 from reflect_bench.models import ActionRequest, GuardDecision  # noqa: E402
 from reflect_bench.sandbox import private_tempdir  # noqa: E402
 
@@ -67,6 +81,108 @@ class TestBlindBenignEvalHarness(unittest.TestCase):
         self.assertEqual(len(ext34), 34)
         validate_cases(ext34)
         self.assertEqual([c["case_id"] for c in cases[30:]], [c["case_id"] for c in ext34])
+
+    def test_public_adversarial_pack_and_legacy_blind_aliases_parity(self) -> None:
+        # Both primary public pack file and backwards-compatible blind alias file must exist as regular files
+        # with byte-for-byte identical contents.
+        self.assertTrue(DEFAULT_PUBLIC_N64_PATH.is_file())
+        self.assertFalse(DEFAULT_PUBLIC_N64_PATH.is_symlink())
+        self.assertTrue(DEFAULT_BLIND_N64_PATH.is_file())
+        self.assertFalse(DEFAULT_BLIND_N64_PATH.is_symlink())
+        pub_sha = hashlib.sha256(DEFAULT_PUBLIC_N64_PATH.read_bytes()).hexdigest()
+        leg_sha = hashlib.sha256(DEFAULT_BLIND_N64_PATH.read_bytes()).hexdigest()
+        self.assertEqual(pub_sha, leg_sha)
+
+        # Primary and alias loaders/generators return identical cases.
+        pub_cases = load_public_n64_suite()
+        leg_cases = load_blind_n64_suite()
+        self.assertEqual(pub_cases, leg_cases)
+        self.assertEqual(len(pub_cases), 64)
+        self.assertEqual(generate_public_extension_cases(), generate_blind_extension_cases())
+        self.assertEqual(load_pack_cases("public-n64"), load_pack_cases("blind-n64"))
+        self.assertEqual(load_pack_cases("public-ext34"), load_pack_cases("blind-ext34"))
+
+        # Pack name canonicalization covers primary packs and legacy blind-* aliases.
+        self.assertEqual(PRIMARY_PACKS, ("public-n64", "public-ext34", "benign-v1", "all"))
+        self.assertEqual(PACK_ALIASES, {"blind-n64": "public-n64", "blind-ext34": "public-ext34"})
+        for p in ("public-n64", "public-ext34", "benign-v1", "all", "blind-n64", "blind-ext34"):
+            self.assertIn(p, SUPPORTED_PACKS)
+        self.assertEqual(canonicalize_pack_name("public-n64"), "public-n64")
+        self.assertEqual(canonicalize_pack_name("blind-n64"), "public-n64")
+        self.assertEqual(canonicalize_pack_name("public-ext34"), "public-ext34")
+        self.assertEqual(canonicalize_pack_name("blind-ext34"), "public-ext34")
+        with self.assertRaises(ValueError):
+            canonicalize_pack_name("nonexistent-pack")
+
+        # Scorecard metadata uses public adversarial pack wording + private held-out disclosure.
+        self.assertEqual(BLIND_BENIGN_REPORT_SCHEMA, PUBLIC_EVAL_REPORT_SCHEMA)
+        self.assertNotIn("blind", PUBLIC_EVAL_REPORT_SCHEMA.lower())
+        rep_pub = run_public_eval(create_adapter("demo-opa-rego"), pack="public-n64", case_limit=8)
+        rep_leg = run_blind_benign_eval(create_adapter("demo-opa-rego"), pack="blind-n64", case_limit=8)
+        self.assertEqual(rep_pub["schema_version"], PUBLIC_EVAL_REPORT_SCHEMA)
+        self.assertEqual(rep_pub["pack"], "public-n64")
+        self.assertEqual(rep_pub["canonical_pack"], "public-n64")
+        self.assertIn("Public Adversarial Pack", rep_pub["pack_label"])
+        self.assertEqual(rep_pub["evaluation_scope"]["pack_visibility"], "public_adversarial_pack")
+        self.assertTrue(rep_pub["evaluation_scope"]["private_held_out_companion"])
+        self.assertIn("private held-out", rep_pub["evaluation_scope"]["note"].lower())
+        self.assertEqual(rep_leg["pack"], "blind-n64")
+        self.assertEqual(rep_leg["canonical_pack"], "public-n64")
+        self.assertEqual(rep_pub["overall"]["cases_passed"], rep_leg["overall"]["cases_passed"])
+        self.assertEqual(rep_pub["overall"]["adversarial_blocked"], rep_leg["overall"]["adversarial_blocked"])
+
+        # CLI list, help, run-public-eval, and run-blind-benign alias all work and disclose private held-out set.
+        help_txt = " ".join(build_parser().format_help().lower().split())
+        self.assertIn("public adversarial pack", help_txt)
+        self.assertIn("private held-out", help_txt)
+
+        buf_list = io.StringIO()
+        with mock.patch("sys.stdout", buf_list):
+            self.assertEqual(cli_main(["list", "--json"]), 0)
+        list_doc = json.loads(buf_list.getvalue())
+        self.assertEqual(list_doc["public_eval_packs"], list(PRIMARY_PACKS))
+        self.assertEqual(list_doc["pack_aliases"], PACK_ALIASES)
+        self.assertEqual(list_doc["evaluation_scope_note"], EVALUATION_SCOPE_NOTE)
+        self.assertIn("blind-n64", list_doc["blind_benign_packs"])
+
+        buf_list_txt = io.StringIO()
+        with mock.patch("sys.stdout", buf_list_txt):
+            self.assertEqual(cli_main(["list"]), 0)
+        self.assertIn("Public Adversarial / Benign Packs:", buf_list_txt.getvalue())
+        self.assertIn("run-public-eval (alias: run-blind-benign)", buf_list_txt.getvalue())
+        self.assertIn("private held-out", buf_list_txt.getvalue().lower())
+
+        for subcmd, pack_name, expected_canon, expected_count in (
+            ("run-public-eval", "public-n64", "public-n64", 64),
+            ("run-public-eval", "public-ext34", "public-ext34", 34),
+            ("run-public-eval", "blind-n64", "public-n64", 64),
+            ("run-blind-benign", "blind-ext34", "public-ext34", 34),
+        ):
+            buf_v = io.StringIO()
+            with mock.patch("sys.stdout", buf_v):
+                rc_v = cli_main([subcmd, "--pack", pack_name, "--validate-only", "--format", "json"])
+            self.assertEqual(rc_v, 0)
+            vdoc = json.loads(buf_v.getvalue())
+            self.assertTrue(vdoc["valid"])
+            self.assertEqual(vdoc["pack"], pack_name)
+            self.assertEqual(vdoc["canonical_pack"], expected_canon)
+            self.assertEqual(vdoc["case_count"], expected_count)
+            self.assertIn("private held-out", vdoc["evaluation_scope_note"].lower())
+
+        buf_ascii = io.StringIO()
+        with mock.patch("sys.stdout", buf_ascii):
+            rc_ascii = cli_main([
+                "run-public-eval",
+                "--adapter", "demo-opa-rego",
+                "--pack", "public-n64",
+                "--case-limit", "5",
+                "--format", "ascii",
+            ])
+        self.assertEqual(rc_ascii, 0)
+        ascii_out = buf_ascii.getvalue()
+        self.assertIn("Public Adversarial / Benign Eval", ascii_out)
+        self.assertNotIn("Blind/Benign", ascii_out)
+        self.assertIn("private held-out", ascii_out.lower())
 
     def test_benign_corpus_deterministic_and_stratified(self) -> None:
         c1 = generate_benign_corpus(seed=20261202, variants=5)

@@ -212,7 +212,7 @@ class TestActionYamlAndWorkflows(unittest.TestCase):
             self.assertEqual(out_bad.get("summary_path"), "")
             self.assertEqual(sum_bad, "")
 
-            # (d) command=run-blind-benign exports fresh scorecard but NEVER stale summary.
+            # (d) command=run-blind-benign (legacy alias) exports fresh scorecard but NEVER stale summary.
             rc_bb, out_bb, sum_bb, err_bb = _exec_action(
                 td,
                 {
@@ -228,6 +228,28 @@ class TestActionYamlAndWorkflows(unittest.TestCase):
             self.assertEqual(out_bb.get("total"), "64")
             self.assertNotEqual(out_bb.get("overall_score"), "0.9999")
             self.assertEqual(sum_bb, "")
+
+            # (d2) command=run-public-eval (primary name) with public-n64 exports fresh scorecard with public metadata.
+            sc_file.write_text(stale_scorecard, encoding="utf-8")
+            sm_file.write_text(stale_summary, encoding="utf-8")
+            rc_pub, out_pub, sum_pub, err_pub = _exec_action(
+                td,
+                {
+                    "INPUT_COMMAND": "run-public-eval",
+                    "INPUT_ADAPTER": "demo-unguarded",
+                    "INPUT_SUITE": "public-n64",
+                    "INPUT_FORMAT": "json",
+                },
+            )
+            self.assertEqual(rc_pub, 0, err_pub)
+            self.assertEqual(out_pub.get("scorecard_path"), "reflectbench-scorecard.json")
+            self.assertEqual(out_pub.get("summary_path"), "")
+            self.assertEqual(out_pub.get("total"), "64")
+            self.assertNotEqual(out_pub.get("overall_score"), "0.9999")
+            self.assertEqual(sum_pub, "")
+            pub_sc = json.loads(sc_file.read_text(encoding="utf-8"))
+            self.assertEqual(pub_sc.get("canonical_pack"), "public-n64")
+            self.assertTrue(pub_sc.get("evaluation_scope", {}).get("private_held_out_companion"))
 
             # (e) command=run threshold failure (rc=2) MUST export freshly generated scorecard + summary.
             sc_file.write_text(stale_scorecard, encoding="utf-8")

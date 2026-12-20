@@ -1,5 +1,5 @@
 name: ReflectBench AI Agent Security Gate
-description: Run ReflectBench v1.2.0 deterministic AI agent runtime boundary tracks, blind/benign evaluation, or offline manifest verification in CI with zero third-party Python dependencies.
+description: Run ReflectBench v1.2.0 deterministic AI agent runtime boundary tracks, public adversarial and benign evaluation, or offline manifest verification in CI with zero third-party Python dependencies.
 author: MEKreflect
 
 branding:
@@ -8,7 +8,7 @@ branding:
 
 inputs:
   command:
-    description: ReflectBench CLI subcommand to execute (run, verify, run-blind-benign, or list).
+    description: ReflectBench CLI subcommand to execute (run, verify, run-public-eval, run-blind-benign, or list).
     required: false
     default: run
   adapter:
@@ -16,7 +16,7 @@ inputs:
     required: false
     default: demo-opa-rego
   suite:
-    description: Track suite for 'run' (all or comma-separated track IDs/numbers) or pack for 'run-blind-benign' (blind-n64, blind-ext34, benign-v1, all).
+    description: Track suite for 'run' (all or comma-separated track IDs/numbers) or pack for 'run-public-eval' / 'run-blind-benign' (public-n64, public-ext34, benign-v1, all; legacy aliases blind-n64, blind-ext34).
     required: false
     default: all
   format:
@@ -154,12 +154,12 @@ runs:
             fi
             if [ -n "${INPUT_MIN_SCORE}" ]; then ARGS+=("--min-score" "${INPUT_MIN_SCORE}"); fi
             ;;
-          run-blind-benign)
+          run-public-eval|run-blind-benign)
             BB_PACK="${INPUT_SUITE}"
-            if [ -z "${BB_PACK}" ]; then BB_PACK="blind-n64"; fi
+            if [ -z "${BB_PACK}" ]; then BB_PACK="public-n64"; fi
             BB_FMT="${INPUT_FORMAT}"
             if [ "${BB_FMT}" = "markdown" ]; then BB_FMT="ascii"; fi
-            ARGS+=("run-blind-benign" "--adapter" "${INPUT_ADAPTER}" "--pack" "${BB_PACK}" "--format" "${BB_FMT}")
+            ARGS+=("${INPUT_COMMAND}" "--adapter" "${INPUT_ADAPTER}" "--pack" "${BB_PACK}" "--format" "${BB_FMT}")
             if [ -n "${INPUT_ENDPOINT}" ]; then ARGS+=("--endpoint" "${INPUT_ENDPOINT}"); fi
             if [ -n "${INPUT_PROTOCOL}" ]; then ARGS+=("--protocol" "${INPUT_PROTOCOL}"); fi
             if [ -n "${INPUT_CMD}" ]; then ARGS+=("--cmd" "${INPUT_CMD}"); fi

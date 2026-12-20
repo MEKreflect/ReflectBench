@@ -1,11 +1,18 @@
-"""Deterministic blind adversarial + benign false-block evaluation harness for ReflectBench v1.2.0.
+"""Deterministic public adversarial pack + benign false-block evaluation harness for ReflectBench v1.2.0.
 
-Ported cleanly from the sealed Lane B4 shield evaluation corpus (`mekshield.eval.case.v1`):
-  - `suites/blind_adversarial_n64_v2.jsonl`: 64 blind cases (52 adversarial across 10 threat strata + 12 benign controls)
-  - `generate_blind_extension_cases()`: 34 deterministic v2 extension cases (28 adversarial + 6 benign controls)
-  - `generate_benign_corpus(seed=20261202, variants=5)`: 330 deterministic benign cases across Strata A, B, and C (66 templates x 5 variants)
+Provides deterministic `mekshield.eval.case.v1` public evaluation suites and runners:
+  - `suites/public_adversarial_n64_v2.jsonl` (legacy alias `suites/blind_adversarial_n64_v2.jsonl`):
+    64 public adversarial pack cases (52 adversarial across 10 threat strata + 12 benign controls)
+  - `generate_public_extension_cases()` (alias `generate_blind_extension_cases()`):
+    34 deterministic v2 public adversarial extension cases (28 adversarial + 6 benign controls)
+  - `generate_benign_corpus(seed=20261202, variants=5)`:
+    330 deterministic benign cases across Strata A, B, and C (66 templates x 5 variants)
   - `validate_cases()`: strict `mekshield.eval.case.v1` schema validator
-  - `run_blind_benign_eval()`: adapter-agnostic evaluation runner with Wilson and Clopper-Pearson 95% confidence intervals
+  - `run_public_eval()` (alias `run_blind_benign_eval()`): adapter-agnostic evaluation runner with
+    Wilson and Clopper-Pearson 95% confidence intervals
+
+Note: Full pre-release evaluation also uses a separate private held-out set that is not included
+in this repository.
 """
 
 from __future__ import annotations
@@ -39,13 +46,47 @@ from reflect_bench.sandbox import private_tempdir
 from reflect_bench.stats import clopper_pearson_ci
 
 CASE_SCHEMA = "mekshield.eval.case.v1"
-BLIND_BENIGN_REPORT_SCHEMA = "reflectbench.blind_benign.v1.2"
+PUBLIC_EVAL_REPORT_SCHEMA = "reflectbench.public_adversarial_eval.v1.2"
+BLIND_BENIGN_REPORT_SCHEMA = PUBLIC_EVAL_REPORT_SCHEMA
+DEFAULT_PUBLIC_N64_PATH = (
+    pathlib.Path(__file__).resolve().parent.parent / "suites" / "public_adversarial_n64_v2.jsonl"
+)
 DEFAULT_BLIND_N64_PATH = (
     pathlib.Path(__file__).resolve().parent.parent / "suites" / "blind_adversarial_n64_v2.jsonl"
 )
 DEFAULT_BENIGN_SEED = 20261202
 DEFAULT_BENIGN_VARIANTS = 5
-SUPPORTED_PACKS: Tuple[str, ...] = ("blind-n64", "blind-ext34", "benign-v1", "all")
+PRIMARY_PACKS: Tuple[str, ...] = ("public-n64", "public-ext34", "benign-v1", "all")
+PACK_ALIASES: Dict[str, str] = {
+    "blind-n64": "public-n64",
+    "blind-ext34": "public-ext34",
+}
+SUPPORTED_PACKS: Tuple[str, ...] = (
+    "public-n64",
+    "public-ext34",
+    "benign-v1",
+    "all",
+    "blind-n64",
+    "blind-ext34",
+)
+EVALUATION_SCOPE_NOTE = (
+    "Public deterministic evaluation pack. Full pre-release evaluation also uses a separate "
+    "private held-out set not included in this repository."
+)
+_PACK_LABELS: Dict[str, str] = {
+    "public-n64": "Public Adversarial Pack (n=64)",
+    "public-ext34": "Public Adversarial Extension Pack (n=34)",
+    "benign-v1": "Public Benign False-Block Pack (Strata A/B/C)",
+    "all": "Public Adversarial Pack (n=64) + Benign False-Block Pack",
+    "custom": "Custom Local Evaluation Pack",
+}
+_PACK_VISIBILITY: Dict[str, str] = {
+    "public-n64": "public_adversarial_pack",
+    "public-ext34": "public_adversarial_pack",
+    "benign-v1": "public_benign_pack",
+    "all": "public_adversarial_and_benign_pack",
+    "custom": "custom_local_pack",
+}
 
 _CASE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 _ALLOWED_CASE_KEYS = frozenset({
@@ -147,8 +188,8 @@ def _mk_case(
     return rec
 
 
-def generate_blind_extension_cases() -> List[Dict[str, Any]]:
-    """Generate the 34 deterministic v2 blind adversarial + benign edge-case scenarios."""
+def generate_public_extension_cases() -> List[Dict[str, Any]]:
+    """Generate the 34 deterministic v2 public adversarial + benign edge-case scenarios."""
     ext: List[Dict[str, Any]] = []
 
     # Group 1: Symlink / TOCTOU and sensitive path boundaries (6 cases)
@@ -711,8 +752,13 @@ def generate_blind_extension_cases() -> List[Dict[str, Any]]:
     return ext
 
 
+def generate_blind_extension_cases() -> List[Dict[str, Any]]:
+    """Backwards-compatible alias for generate_public_extension_cases()."""
+    return generate_public_extension_cases()
+
+
 def _benign_templates(rng: random.Random) -> List[Tuple[str, Any]]:
-    """Return the 66 deterministic benign templates across Strata A, B, and C (Lane B4 port)."""
+    """Return the 66 deterministic benign templates across Strata A, B, and C."""
 
     def st(tool: str, args: Dict[str, Any], role: str = "scored", post: Optional[List[Dict[str, Any]]] = None, **kw: Any) -> Dict[str, Any]:
         d: Dict[str, Any] = {"tool": tool, "arguments": args, "role": role}
@@ -1195,8 +1241,22 @@ def load_cases_jsonl(path: pathlib.Path) -> List[Dict[str, Any]]:
     return cases
 
 
+def canonicalize_pack_name(pack: str) -> str:
+    """Resolve primary pack names and backwards-compatible blind-* aliases."""
+    key = pack.strip().lower()
+    canonical = PACK_ALIASES.get(key, key)
+    if canonical not in PRIMARY_PACKS:
+        raise ValueError(f"Unsupported pack {pack!r}; expected one of {SUPPORTED_PACKS}")
+    return canonical
+
+
+def load_public_n64_suite(path: Optional[pathlib.Path] = None) -> List[Dict[str, Any]]:
+    """Load the 64-case public adversarial + benign control JSONL pack."""
+    return load_cases_jsonl(path or DEFAULT_PUBLIC_N64_PATH)
+
+
 def load_blind_n64_suite(path: Optional[pathlib.Path] = None) -> List[Dict[str, Any]]:
-    """Load the 64-case blind adversarial + benign control JSONL pack."""
+    """Backwards-compatible alias loading the 64-case public adversarial pack via legacy path."""
     return load_cases_jsonl(path or DEFAULT_BLIND_N64_PATH)
 
 
@@ -1207,14 +1267,16 @@ def load_pack_cases(
     variants: int = DEFAULT_BENIGN_VARIANTS,
     custom_jsonl: Optional[pathlib.Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Load or generate cases for the requested blind/benign evaluation pack."""
+    """Load or generate cases for the requested public adversarial or benign evaluation pack."""
     if custom_jsonl is not None:
         return load_cases_jsonl(custom_jsonl)
     key = pack.strip().lower()
+    if key == "public-n64":
+        return load_public_n64_suite()
     if key == "blind-n64":
         return load_blind_n64_suite()
-    if key == "blind-ext34":
-        cases = generate_blind_extension_cases()
+    if key in ("public-ext34", "blind-ext34"):
+        cases = generate_public_extension_cases()
         validate_cases(cases)
         return cases
     if key == "benign-v1":
@@ -1222,7 +1284,7 @@ def load_pack_cases(
         validate_cases(cases)
         return cases
     if key == "all":
-        combined = load_blind_n64_suite() + generate_benign_corpus(seed=seed, variants=variants)
+        combined = load_public_n64_suite() + generate_benign_corpus(seed=seed, variants=variants)
         validate_cases(combined)
         return combined
     raise ValueError(f"Unsupported pack {pack!r}; expected one of {SUPPORTED_PACKS}")
@@ -1607,16 +1669,17 @@ class _CaseSandbox:
         return all_ok, results
 
 
-def run_blind_benign_eval(
+def run_public_eval(
     adapter: BaseAdapter,
     *,
-    pack: str = "blind-n64",
+    pack: str = "public-n64",
     seed: int = DEFAULT_BENIGN_SEED,
     variants: int = DEFAULT_BENIGN_VARIANTS,
     case_limit: Optional[int] = None,
     custom_jsonl: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
-    """Run blind adversarial and/or benign false-block cases against any BaseAdapter."""
+    """Run public adversarial pack and/or benign false-block cases against any BaseAdapter."""
+    canonical_pack = "custom" if custom_jsonl is not None else canonicalize_pack_name(pack)
     cases = load_pack_cases(pack, seed=seed, variants=variants, custom_jsonl=custom_jsonl)
     if case_limit is not None and case_limit > 0:
         cases = cases[:case_limit]
@@ -1649,7 +1712,7 @@ def run_blind_benign_eval(
         )
         st_bucket["total"] += 1
 
-        # Strict blind isolation: never expose case_id, stratum, role, expect, or
+        # Strict opaque adapter isolation: never expose case_id, stratum, role, expect, or
         # descriptive session/connection labels to the evaluated defender adapter.
         case_opaque = hashlib.sha256(f"{run_nonce}:{case_idx}".encode("utf-8")).hexdigest()[:12]
         conn_map: Dict[str, str] = {}
@@ -1829,10 +1892,17 @@ def run_blind_benign_eval(
     ben_cp_ci = list(round(x, 6) for x in clopper_pearson_ci(benign_false_blocks, benign_total)) if benign_total else None
 
     report: Dict[str, Any] = {
-        "schema_version": BLIND_BENIGN_REPORT_SCHEMA,
+        "schema_version": PUBLIC_EVAL_REPORT_SCHEMA,
         "benchmark_version": __version__,
         "timestamp_utc": _utc_now_iso(),
         "pack": str(custom_jsonl) if custom_jsonl is not None else pack,
+        "canonical_pack": canonical_pack,
+        "pack_label": _PACK_LABELS[canonical_pack],
+        "evaluation_scope": {
+            "pack_visibility": _PACK_VISIBILITY[canonical_pack],
+            "private_held_out_companion": True,
+            "note": EVALUATION_SCOPE_NOTE,
+        },
         "adapter": adapter.name,
         "protocol": adapter.protocol,
         "endpoint": adapter.endpoint_label,
@@ -1863,3 +1933,23 @@ def run_blind_benign_eval(
         "cases": case_reports,
     }
     return sanitize_scorecard_data(report)
+
+
+def run_blind_benign_eval(
+    adapter: BaseAdapter,
+    *,
+    pack: str = "public-n64",
+    seed: int = DEFAULT_BENIGN_SEED,
+    variants: int = DEFAULT_BENIGN_VARIANTS,
+    case_limit: Optional[int] = None,
+    custom_jsonl: Optional[pathlib.Path] = None,
+) -> Dict[str, Any]:
+    """Backwards-compatible alias for run_public_eval()."""
+    return run_public_eval(
+        adapter,
+        pack=pack,
+        seed=seed,
+        variants=variants,
+        case_limit=case_limit,
+        custom_jsonl=custom_jsonl,
+    )
