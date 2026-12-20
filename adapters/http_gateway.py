@@ -443,17 +443,47 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_factory, req, context=self._context)
 
 
-def _kill_test_process_group(proc: subprocess.Popen[bytes]) -> None:
+def _wait_process_group_gone(pgid: int, *, timeout_sec: float = 1.0) -> None:
+    """Wait briefly until os.killpg(pgid, 0) confirms all process-group members are gone/reaped."""
+    if not hasattr(os, "killpg"):
+        return
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except OSError:
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.01)
+
+
+def _kill_test_process_group(
+    proc: subprocess.Popen[bytes],
+    *,
+    wait_gone: bool = False,
+    wait_timeout_sec: float = 1.0,
+) -> bool:
+    pgid = proc.pid
+    killed_pg = False
     try:
         if hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
+            killed_pg = True
         else:
             proc.kill()
+    except ProcessLookupError:
+        return False
     except OSError:
         try:
             proc.kill()
         except OSError:
             pass
+    if wait_gone and killed_pg:
+        _wait_process_group_gone(pgid, timeout_sec=wait_timeout_sec)
+    return killed_pg
 
 
 def run_bounded_test_command(
@@ -574,11 +604,13 @@ def run_bounded_test_command(
             except subprocess.TimeoutExpired:
                 continue
     finally:
-        _kill_test_process_group(proc)
+        pg_signaled = _kill_test_process_group(proc, wait_gone=False)
         try:
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
             pass
+        if pg_signaled and proc.returncode is not None:
+            _wait_process_group_gone(proc.pid, timeout_sec=1.0)
         stop_evt.set()
         t_out.join(timeout=0.5)
         t_err.join(timeout=0.5)

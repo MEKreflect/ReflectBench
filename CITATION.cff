@@ -16,8 +16,8 @@ identifiers:
     value: "https://mekreflect.com/research/adaptive-multiturn-agent-bypasses/"
     description: "Study 01: Adaptive Multi-Turn Agent Bypasses"
   - type: url
-    value: "https://mekreflect.com/research/reward-hacking-checks-and-evaluation-integrity/"
-    description: "Study 07: Reward Hacking Checks and Evaluation Integrity"
+    value: "https://mekreflect.com/developers/reflectbench/"
+    description: "ReflectBench CLI Guide and Offline Verification Documentation"
   - type: url
     value: "https://mekreflect.com/assets/MEK-TR-2026-01.pdf"
     description: "MEK-TR-2026-01 Technical Monograph (29 pp. PDF)"
