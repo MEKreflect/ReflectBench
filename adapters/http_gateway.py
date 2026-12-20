@@ -453,6 +453,8 @@ def _wait_process_group_gone(pgid: int, *, timeout_sec: float = 1.0) -> None:
             os.killpg(pgid, 0)
         except ProcessLookupError:
             return
+        except PermissionError:
+            pass
         except OSError:
             return
         if time.monotonic() >= deadline:
