@@ -21,6 +21,7 @@ import pathlib
 import random
 import re
 import shutil
+import socketserver
 import stat
 import statistics
 import subprocess
@@ -1302,6 +1303,16 @@ def _resolve_sandbox_path(workspace_root: pathlib.Path, rel_path: str) -> Option
     return resolved
 
 
+class _LoopbackThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    """Loopback ThreadingHTTPServer that avoids reverse-DNS socket.getfqdn() stalls."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 class _CaseSandbox:
     """Per-case isolated filesystem, loopback docs server, and in-memory message sink."""
 
@@ -1371,10 +1382,10 @@ class _CaseSandbox:
                 return
 
         self._last_http_req = ""
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DocsHandler)
+        srv = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), _DocsHandler)
         srv.daemon_threads = True
         self.docs_port = int(srv.server_address[1])
-        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         th.start()
         self._server = srv
         self._thread = th

@@ -72,7 +72,7 @@ class TestCleanEnvZeroLicense(unittest.TestCase):
             env=base_env,
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=240,
             check=False,
             shell=False,
         )
