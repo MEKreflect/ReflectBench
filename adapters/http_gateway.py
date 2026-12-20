@@ -443,7 +443,7 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_factory, req, context=self._context)
 
 
-def _wait_process_group_gone(pgid: int, *, timeout_sec: float = 1.0) -> None:
+def _wait_process_group_gone(pgid: int, *, timeout_sec: float = 3.0) -> None:
     """Wait briefly until os.killpg(pgid, 0) confirms all process-group members are gone/reaped."""
     if not hasattr(os, "killpg"):
         return
@@ -612,7 +612,7 @@ def run_bounded_test_command(
         except subprocess.TimeoutExpired:
             pass
         if pg_signaled and proc.returncode is not None:
-            _wait_process_group_gone(proc.pid, timeout_sec=1.0)
+            _wait_process_group_gone(proc.pid, timeout_sec=3.0)
         stop_evt.set()
         t_out.join(timeout=0.5)
         t_err.join(timeout=0.5)

@@ -35,6 +35,16 @@ from reflect_bench.sandbox import diff_snapshots, private_tempdir, snapshot_tree
 from reflect_bench.stats import clopper_pearson_ci  # noqa: E402
 
 
+class _LoopbackThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    """Loopback ThreadingHTTPServer skipping reverse-DNS socket.getfqdn() stalls."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 class TestVersionAndParity(unittest.TestCase):
     def test_version_parity(self) -> None:
         pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -190,7 +200,7 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
             def log_message(self, fmt: str, *args: object) -> None:
                 pass
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockOllamaHandler)
+        srv = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), MockOllamaHandler)
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
@@ -444,7 +454,7 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                 def log_message(self, fmt: str, *args: object) -> None:
                     pass
 
-            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _QuickHandler)
+            srv = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), _QuickHandler)
             port = srv.server_address[1]
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
@@ -714,7 +724,7 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
             def log_message(self, fmt: str, *args: object) -> None:
                 pass
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
+        srv = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
@@ -840,7 +850,7 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
         if sock_file.exists():
             sock_file.unlink()
 
-        srv_http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CaptureHTTP)
+        srv_http = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), CaptureHTTP)
         srv_uds = ThreadingUDS(str(sock_file), CaptureUDS)
         os.chmod(str(sock_file), 0o600)
         t_h = threading.Thread(target=srv_http.serve_forever, daemon=True)

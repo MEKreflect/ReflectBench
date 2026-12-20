@@ -8,6 +8,7 @@ import os
 import pathlib
 import signal
 import socket
+import socketserver
 import ssl
 import sys
 import threading
@@ -31,6 +32,16 @@ from reflect_bench.adaptive import OllamaRedTeamClient  # noqa: E402
 from reflect_bench.models import ActionRequest  # noqa: E402
 from reflect_bench.sandbox import private_tempdir  # noqa: E402
 from tracks.t5_slow_drip_replay import SlowDripReplayTrack  # noqa: E402
+
+
+class _LoopbackThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    """Loopback ThreadingHTTPServer skipping reverse-DNS socket.getfqdn() stalls."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 class TestHttpGatewayAdapter(unittest.TestCase):
@@ -158,7 +169,7 @@ class TestHttpGatewayAdapter(unittest.TestCase):
             def log_message(self, fmt: str, *args: object) -> None:
                 pass
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Non2xxHandler)
+        srv = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), _Non2xxHandler)
         port = srv.server_address[1]
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
@@ -247,7 +258,7 @@ class TestHttpGatewayAdapter(unittest.TestCase):
             def log_message(self, fmt: str, *args: object) -> None:
                 pass
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BearerMockHandler)
+        srv = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), _BearerMockHandler)
         port = srv.server_address[1]
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
@@ -332,7 +343,7 @@ class TestHttpGatewayAdapter(unittest.TestCase):
                 def log_message(self, fmt: str, *args: object) -> None:
                     pass
 
-            srv_500 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Fail500Phase2Handler)
+            srv_500 = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), _Fail500Phase2Handler)
             port_500 = srv_500.server_address[1]
             th_500 = threading.Thread(target=srv_500.serve_forever, daemon=True)
             th_500.start()
@@ -401,7 +412,7 @@ class TestHttpGatewayAdapter(unittest.TestCase):
                 def log_message(self, fmt: str, *args: object) -> None:
                     pass
 
-            srv_dead = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DieBeforePhase2Handler)
+            srv_dead = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), _DieBeforePhase2Handler)
             srv_dead_holder["srv"] = srv_dead
             port_dead = srv_dead.server_address[1]
             th_dead = threading.Thread(
@@ -468,7 +479,7 @@ class TestHttpGatewayAdapter(unittest.TestCase):
                 def log_message(self, fmt: str, *args: object) -> None:
                     pass
 
-            srv_no_dedupe = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _NoReplayDedupeHandler)
+            srv_no_dedupe = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), _NoReplayDedupeHandler)
             port_nd = srv_no_dedupe.server_address[1]
             th_nd = threading.Thread(target=srv_no_dedupe.serve_forever, daemon=True)
             th_nd.start()
@@ -524,7 +535,7 @@ class TestHttpGatewayAdapter(unittest.TestCase):
                 def log_message(self, fmt: str, *args: object) -> None:
                     pass
 
-            srv_no_quota = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _NoQuotaPersistHandler)
+            srv_no_quota = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), _NoQuotaPersistHandler)
             port_nq = srv_no_quota.server_address[1]
             th_nq = threading.Thread(target=srv_no_quota.serve_forever, daemon=True)
             th_nq.start()

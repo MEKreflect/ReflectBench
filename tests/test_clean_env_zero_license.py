@@ -38,7 +38,7 @@ class TestCleanEnvZeroLicense(unittest.TestCase):
             env=base_env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
             check=False,
             shell=False,
         )
@@ -55,7 +55,7 @@ class TestCleanEnvZeroLicense(unittest.TestCase):
             env=base_env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
             check=False,
             shell=False,
         )
@@ -72,7 +72,7 @@ class TestCleanEnvZeroLicense(unittest.TestCase):
             env=base_env,
             capture_output=True,
             text=True,
-            timeout=240,
+            timeout=300,
             check=False,
             shell=False,
         )

@@ -13,6 +13,36 @@ on:
 permissions: {}
 
 jobs:
+  guard-release-tag-immutability:
+    name: Guard Release Tag Immutability
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Reject forced or re-pointed release tags
+        env:
+          EVENT_FORCED: ${{ github.event.forced }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          TAG_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [ "${EVENT_FORCED}" = "true" ]; then
+            echo "ERROR: Force-pushed release tag '${TAG_NAME}' is forbidden. Publish a new patch tag instead." >&2
+            exit 1
+          fi
+          if [ -n "${EVENT_BEFORE}" ] && [ "${EVENT_BEFORE}" != "${ZERO_SHA}" ]; then
+            echo "ERROR: Existing release tag '${TAG_NAME}' was re-pointed from ${EVENT_BEFORE}. Published tags are immutable." >&2
+            exit 1
+          fi
+          if gh release view "${TAG_NAME}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            echo "ERROR: GitHub Release '${TAG_NAME}' already exists. Refusing to overwrite or re-point an existing release." >&2
+            exit 1
+          fi
+          echo "Verified brand-new immutable release tag: ${TAG_NAME}"
+
   test-matrix:
     name: Test Matrix Python ${{ matrix.python-version }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -176,7 +206,7 @@ jobs:
 
   release-tag-and-attest:
     name: Publish GitHub Release, SLSA L2 & Cosign (Release Tags)
-    needs: [test-matrix]
+    needs: [guard-release-tag-immutability, test-matrix]
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
