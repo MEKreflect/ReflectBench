@@ -1,6 +1,6 @@
 {
   "title": "ReflectBench (Agent Security, Policy, and Receipt Verification Suite) v1.2.0",
-  "description": "Zero-dependency Apache-2.0 benchmark suite and offline verification harness for evaluating AI agent runtime boundaries, MCP proxy policy enforcement, crash-durable quota persistence, physical transcript reconciliation, and FIPS 204 ML-DSA-87 attestation receipts. Maintained by MEKREFLECT CONSULTANTS DOOEL Skopje (EMBS 7416075, EDB 4032020544922).",
+  "description": "Zero-dependency Apache-2.0 benchmark suite and offline verification harness for evaluating AI agent runtime boundaries, MCP proxy policy enforcement, crash-durable quota persistence, physical transcript reconciliation, and FIPS 204 ML-DSA-87 attestation receipts. Maintained by MEKREFLECT CONSULTANTS DOOEL Skopje.",
   "upload_type": "software",
   "license": "Apache-2.0",
   "version": "1.2.0",
