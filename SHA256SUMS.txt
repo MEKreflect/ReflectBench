@@ -1,5 +1,5 @@
 9577b26c8cc75c7b9fd0ad37a02a9e552e0156e606a7eb2cf198d16c1330af1e  .github/dependabot.yml
-c60b1567033280779d2dcadabfdd3fd050e13adbf1fdd43bbc1edf8995686947  .github/workflows/ci-slsa-openssf.yml
+1f9407fdf45aa56113c6fc9cf95b151e8ba515f09582260d88b67cc7a11d5941  .github/workflows/ci-slsa-openssf.yml
 49610518f898e649ea7bb63837e9d74170116b25ebdbc0b65312c7d3c2d663e9  .github/workflows/scorecard.yml
 3d6e52a5f93f99bdc4d650b750658971ef2a00ecae5b7eb6cddecb29cca6a99c  .gitignore
 c5892108df9f11fb61a3be2a4178ab69928fd8516f350fb00dff3737c0e7abb7  .zenodo.json

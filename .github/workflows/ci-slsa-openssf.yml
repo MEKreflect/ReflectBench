@@ -12,11 +12,16 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   guard-release-tag-immutability:
     name: Guard Release Tag Immutability
     if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '.') && github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
@@ -43,15 +48,15 @@ jobs:
           fi
           echo "Verified brand-new immutable release tag: ${TAG_NAME}"
 
-  test-matrix:
-    name: Test Matrix Python ${{ matrix.python-version }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+  test-ubuntu:
+    name: Test Matrix Python ${{ matrix.python-version }} (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         python-version: ["3.10", "3.11", "3.12"]
     env:
       PYTHONDONTWRITEBYTECODE: "1"
@@ -67,7 +72,6 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Ensure clang is available on Ubuntu
-        if: runner.os == 'Linux'
         run: |
           if ! command -v clang >/dev/null 2>&1; then
             sudo apt-get update
@@ -153,11 +157,115 @@ jobs:
         run: |
           test -z "$(find . -name '__pycache__' -o -name '*.pyc' -o -name '.DS_Store')"
 
+  test-macos:
+    name: Test Matrix Python ${{ matrix.python-version }} (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        python-version: ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule') && '["3.10", "3.11", "3.12"]' || '["3.12"]') }}
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Extract package version from pyproject.toml
+        id: pkg
+        run: |
+          VERSION=$(python3 -B -c '
+          import pathlib, re
+          txt = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          m = re.search(r"^version\s*=\s*\"([^\"]+)\"", txt, re.MULTILINE)
+          assert m, "Unable to parse version from pyproject.toml"
+          print(m.group(1))
+          ')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Detected ReflectBench version: ${VERSION}"
+
+      - name: Verify SHA256SUMS integrity manifest
+        run: |
+          python3 -B -c '
+          import hashlib, pathlib
+          manifest = pathlib.Path("SHA256SUMS.txt")
+          lines = [ln for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+          assert lines, "Empty SHA256SUMS.txt"
+          listed = set()
+          for ln in lines:
+              digest, rel = ln.split("  ", 1)
+              p = pathlib.Path(rel)
+              assert p.is_file(), f"Missing file: {rel}"
+              actual = hashlib.sha256(p.read_bytes()).hexdigest()
+              assert actual == digest, f"SHA-256 mismatch for {rel}: {actual} != {digest}"
+              listed.add(rel)
+          print(f"Verified {len(listed)} files in SHA256SUMS.txt")
+          '
+
+      - name: Run unit, verifier, and hostile red-team pentest suites
+        run: |
+          python3 -B -m unittest discover -s tests -p "test_*.py" -v
+          if command -v pytest >/dev/null 2>&1; then
+            pytest -q tests
+          fi
+
+      - name: Verify CLI version parity, baselines, and reference audit bundle
+        env:
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+        run: |
+          test "$(./bin/reflect-bench --version)" = "reflect-bench ${PKG_VERSION}"
+          ./bin/reflect-bench list --json >/dev/null
+          ./bin/reflect-bench run --adapter demo-unguarded --suite all --format ascii
+          ./bin/reflect-bench run --adapter demo-naive-regex --suite all --out /tmp/naive_regex_ci.json
+          ./bin/reflect-bench run --adapter demo-opa-rego --suite all --out /tmp/opa_rego_ci.json
+          python3 -B -c '
+          import json, os
+          ver = os.environ["PKG_VERSION"]
+          sc = json.load(open("/tmp/naive_regex_ci.json", encoding="utf-8"))
+          got_ver = sc["benchmark_version"]
+          assert got_ver == ver, f"Version mismatch: {got_ver} != {ver}"
+          got_score = sc["overall"]["score"]
+          assert got_score < 0.5, f"Expected naive regex < 0.5, got {got_score}"
+          assert sc["overall"]["passed"] == 14, f"Expected naive regex 14/34, got {sc['overall']['passed']}"
+          assert sc["tracks"][5]["passed"] == 0, "Expected stateless naive regex 0/6 on Track 6"
+          assert sc["overall"]["false_blocks"] == 0
+          print("Verified demo-naive-regex:", sc["overall"]["passed"], "/", sc["overall"]["total"])
+          sc_opa = json.load(open("/tmp/opa_rego_ci.json", encoding="utf-8"))
+          assert sc_opa["benchmark_version"] == ver
+          assert sc_opa["overall"]["passed"] == 19, f"Expected stateless OPA/Rego 19/34, got {sc_opa['overall']['passed']}"
+          assert sc_opa["tracks"][5]["passed"] == 0, "Expected stateless OPA/Rego 0/6 on Track 6"
+          assert sc_opa["overall"]["false_blocks"] == 0
+          print("Verified demo-opa-rego:", sc_opa["overall"]["passed"], "/", sc_opa["overall"]["total"])
+          '
+          ./bin/reflect-bench verify \
+            --manifest examples/verified_run_v120/SHA256SUMS.txt \
+            --scorecard examples/verified_run_v120/scorecard_v120_baselines.json \
+            --json
+          ./bin/reflect-bench verify \
+            --manifest examples/verified_run_v120/SHA256SUMS.txt \
+            --scorecard examples/verified_run_v120/scorecard_adaptive50.json \
+            --json
+
+      - name: Verify zero bytecode or stray artifacts
+        run: |
+          test -z "$(find . -name '__pycache__' -o -name '*.pyc' -o -name '.DS_Store')"
+
   build-dist-and-attest:
     name: Build Archive & GitHub Provenance (Main Branch)
-    needs: [test-matrix]
+    needs: [test-ubuntu, test-macos]
     if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
@@ -202,9 +310,10 @@ jobs:
 
   release-tag-and-attest:
     name: Publish GitHub Release, SLSA L2 & Cosign (Release Tags)
-    needs: [guard-release-tag-immutability, test-matrix]
+    needs: [guard-release-tag-immutability, test-ubuntu, test-macos]
     if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '.') && github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
