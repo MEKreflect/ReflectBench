@@ -52,11 +52,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
-        exclude:
-          # Ubuntu 26.04 (ubuntu-latest) dropped EOL Python 3.9 from actions/setup-python.
-          - os: ubuntu-latest
-            python-version: "3.9"
+        python-version: ["3.10", "3.11", "3.12"]
     env:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:

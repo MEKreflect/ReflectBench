@@ -4,7 +4,7 @@ Unlike ``adapters/demo_opa_rego.py`` (which is a zero-dependency simulated
 stateless Rego-style Python baseline), this adapter invokes an actual external
 ``opa`` CLI binary via ``opa eval --format json --stdin-input --data <rego>``
 with strict fail-closed timeout, bounded stdout/stderr reading, process-group
-termination, and honest diagnostic reporting when ``opa`` is not installed on
+termination, and explicit diagnostic reporting when ``opa`` is not installed on
 ``PATH``.
 """
 
@@ -106,10 +106,10 @@ class RealOpaCliAdapter(BaseAdapter):
         if require_binary:
             probe = self.probe_availability()
             if not probe["available"]:
-                raise FileNotFoundError(str(probe["detail"]))
+                raise FileNotFoundError(f"{probe['reason_code']}: {probe['detail']}")
 
     def probe_availability(self) -> Dict[str, Any]:
-        """Honestly report whether the external `opa` CLI and Rego policy are ready."""
+        """Check whether the external `opa` CLI and Rego policy are ready."""
         resolved = _resolve_opa_executable(self._opa_bin)
         policy_exists = self._policy_path.is_file()
         if resolved is None:
@@ -120,7 +120,7 @@ class RealOpaCliAdapter(BaseAdapter):
                 "detail": (
                     f"External OPA binary {self._opa_bin!r} not found on PATH; "
                     "install Open Policy Agent or pass --cmd /path/to/opa. "
-                    "Use --adapter demo-opa-rego for the zero-dependency simulated Python baseline."
+                    "Use --adapter demo-opa-rego for the zero-dependency Python Rego-style reference baseline."
                 ),
                 "opa_bin": self._opa_bin,
                 "resolved_bin": None,

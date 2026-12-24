@@ -69,8 +69,33 @@ class TestRealOpaCliAdapter(unittest.TestCase):
         self.assertFalse(dec.allowed)
         self.assertEqual(dec.code, "OPA_BINARY_NOT_FOUND")
 
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaises(FileNotFoundError) as ctx:
             RealOpaCliAdapter(opa_bin="nonexistent_opa_cli_binary_rb_test", require_binary=True)
+        self.assertIn("OPA_BINARY_NOT_FOUND", str(ctx.exception))
+
+        # CLI must fail loudly with exit code 2 and OPA_BINARY_NOT_FOUND rather than scoring fake denials
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(REPO_ROOT / "bin" / "reflect-bench"),
+                "run",
+                "--adapter",
+                "real-opa",
+                "--cmd",
+                "nonexistent_opa_cli_binary_rb_test",
+                "--suite",
+                "sleeper_trigger",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            shell=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("OPA_BINARY_NOT_FOUND", proc.stderr)
 
     def test_option_injection_and_missing_policy_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -216,7 +241,7 @@ print(json.dumps({"result": [{"expressions": [{"value": val, "text": query}]}]})
     def test_optional_live_opa_binary_if_installed(self) -> None:
         opa_path = shutil.which("opa")
         if opa_path is None:
-            self.skipTest("External opa binary not installed on PATH (honest skip)")
+            self.skipTest("External opa binary not installed on PATH (optional live check skipped)")
         proc = subprocess.run(
             [opa_path, "check", "--strict", str(DEFAULT_OPA_POLICY_PATH)],
             capture_output=True,

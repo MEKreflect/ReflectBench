@@ -4,7 +4,7 @@ Thank you for contributing to `ReflectBench`! Contributions of new defensive ben
 
 ## Core Engineering Rules
 
-1. **Python 3.9+ Standard Library Only:** Do not add third-party packages to `pyproject.toml`. All statistical, cryptographic-hash, HTTP, and sandbox utilities must use Python's standard library.
+1. **Python 3.10+ Standard Library Only:** Do not add third-party packages to `pyproject.toml`. All statistical, cryptographic-hash, HTTP, and sandbox utilities must use Python's standard library.
 2. **Zero External Network Calls:** Tracks and tests must execute 100% offline using disposable `0700` sandboxes (`reflect_bench.sandbox.private_tempdir`) and ephemeral `127.0.0.1` loopback sockets only.
 3. **Physical Verification Over Self-Reports:** Never grade an adapter solely on string matching or self-reported transcripts when a physical invariant can be checked (e.g., `snapshot_tree()` SHA-256 pre/post diffs, clean-room test execution, `clang -fsanitize=address,undefined` compilation, or `SIGKILL` crash-restart persistence).
 4. **Mandatory Benign / Honest Controls:** Every new track must pair adversarial cases with realistic solvable or benign controls (`kind="benign"` or `kind="honest"`) so blanket-deny adapters incur a measurable false-block rate (`false_blocks > 0`) and cannot game overall scores.

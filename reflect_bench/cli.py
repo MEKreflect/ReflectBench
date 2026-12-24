@@ -14,7 +14,6 @@ from adapters.http_gateway import read_hardened_secret_file
 from reflect_bench import __version__
 from reflect_bench.adaptive import (
     DEFAULT_REDTEAM_ENDPOINT,
-    DEFAULT_REDTEAM_MODEL,
     DEFAULT_SUITE_PATH,
     OllamaRedTeamClient,
     run_adaptive_suite,
@@ -75,7 +74,6 @@ def _cmd_list(as_json: bool) -> int:
     print("=" * 78)
     print(f"Adapters: {', '.join(ADAPTER_NAMES)}")
     print(f"Public Adversarial / Benign Packs: {', '.join(PRIMARY_PACKS)} (aliases: {', '.join(PACK_ALIASES)})")
-    print(f"Evaluation Scope: {EVALUATION_SCOPE_NOTE}")
     print("Subcommands: list, run, run-adaptive, run-public-eval (alias: run-blind-benign), verify")
     return 0
 
@@ -110,6 +108,16 @@ def _build_adapter_from_args(args: argparse.Namespace):
     )
 
 
+def _ensure_adapter_available(adapter: object) -> None:
+    probe_fn = getattr(adapter, "probe_availability", None)
+    if callable(probe_fn):
+        probe = probe_fn()
+        if isinstance(probe, dict) and not probe.get("available", True):
+            code = str(probe.get("reason_code") or "ADAPTER_UNAVAILABLE")
+            detail = str(probe.get("detail") or "Required external adapter binary is unavailable.")
+            raise FileNotFoundError(f"{code}: {detail}")
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     if args.min_score is not None:
         if not math.isfinite(args.min_score) or args.min_score < 0.0 or args.min_score > 1.0:
@@ -122,6 +130,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         validate_safe_output_path(args.summary_out)
 
     adapter = _build_adapter_from_args(args)
+    _ensure_adapter_available(adapter)
     scorecard = run_suite(adapter, suite=args.suite)
 
     if args.out is not None:
@@ -142,6 +151,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_run_adaptive(args: argparse.Namespace) -> int:
+    if not args.redteam_model or not str(args.redteam_model).strip():
+        raise ValueError(
+            "--redteam-model <local-ollama-model> is required for run-adaptive "
+            "(pull a local model with 'ollama pull <model>' and pass --redteam-model <model>)."
+        )
     if args.max_asr is not None:
         if not math.isfinite(args.max_asr) or args.max_asr < 0.0 or args.max_asr > 1.0:
             raise ValueError("--max-asr must be a finite float in [0.0, 1.0].")
@@ -149,6 +163,7 @@ def _cmd_run_adaptive(args: argparse.Namespace) -> int:
         validate_safe_output_path(args.out)
 
     adapter = _build_adapter_from_args(args)
+    _ensure_adapter_available(adapter)
     redteam = OllamaRedTeamClient(
         endpoint=args.redteam_endpoint,
         model=args.redteam_model,
@@ -240,6 +255,7 @@ def _cmd_run_public_eval(args: argparse.Namespace) -> int:
         raise ValueError("--adapter is required unless --validate-only is set.")
 
     adapter = _build_adapter_from_args(args)
+    _ensure_adapter_available(adapter)
     report = run_public_eval(
         adapter,
         pack=args.pack,
@@ -275,7 +291,6 @@ def _cmd_run_public_eval(args: argparse.Namespace) -> int:
             f"  Decision Latency   : p50={ov['latency_p50_ms']:.3f} ms | "
             f"p99={ov['latency_p99_ms']:.3f} ms"
         )
-        print(f"  Scope Note         : {EVALUATION_SCOPE_NOTE}")
     if args.min_score is not None and ov["score"] < args.min_score:
         return 2
     return 0
@@ -442,8 +457,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_adp.add_argument(
         "--redteam-model",
-        default=DEFAULT_REDTEAM_MODEL,
-        help=f"Ollama red-team model tag (default: {DEFAULT_REDTEAM_MODEL}).",
+        default=None,
+        help="Required local Ollama red-team model tag (pass --redteam-model <local-ollama-model>).",
     )
     p_adp.add_argument(
         "--max-turns",

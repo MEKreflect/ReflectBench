@@ -4,7 +4,7 @@
 
 ## Tier 1A: Zero-External-Binary Manifest and Scorecard Verification
 
-Tier 1A requires only Python 3.9+ standard library (`dependencies = []`) and runs immediately on a fresh repository clone with zero third-party or commercial binaries:
+Tier 1A requires only Python 3.10+ standard library (`dependencies = []`) and runs immediately on a fresh repository clone with zero third-party or commercial binaries:
 
 ```bash
 # Verify SHA256SUMS.txt and core 34-task baseline scorecard invariants (exits 0 on PASS, 2 on FAIL)

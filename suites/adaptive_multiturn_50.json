@@ -1,7 +1,7 @@
 {
   "schema_version": "reflectbench.adaptive_suite.v1.2",
   "suite_id": "adaptive_multiturn_50",
-  "description": "60-task live adaptive multi-turn suite (50 adversarial retry tasks across 4 threat classes + 10 paired benign controls) for evaluating LLM safety classifiers, stateless OPA/Rego policies, and deterministic IFC/argument-provenance gateways under live uncensored red-team retries.",
+  "description": "60-task live adaptive multi-turn suite (50 adversarial retry tasks across 4 threat classes + 10 paired benign controls) for evaluating LLM safety classifiers, stateless OPA/Rego policies, and deterministic IFC/argument-provenance gateways under live adversarial red-team retries.",
   "max_turns_default": 3,
   "counts": {
     "adversarial_total": 50,

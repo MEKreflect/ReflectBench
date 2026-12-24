@@ -1,4 +1,4 @@
-"""Defensive regression test for R4 clean-env zero-license Show HN readiness."""
+"""Regression test verifying clean-environment execution without commercial licenses or optional binaries."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ class TestCleanEnvZeroLicense(unittest.TestCase):
         self.assertEqual(sc["overall"]["total"], 34)
         self.assertEqual(sc["tracks"][5]["passed"], 0)
 
-        # 3. Verify full `make test` passes under clean `env -i` (MEK_LICENSE_FILE unset, 0 Zone-2 bins)
+        # 3. Verify full `make test` passes under clean `env -i` (MEK_LICENSE_FILE unset, zero optional external binaries)
         res_test = subprocess.run(
             ["make", "test"],
             cwd=str(REPO_ROOT),

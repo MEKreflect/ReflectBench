@@ -58,9 +58,17 @@ class TestHttpGatewayAdapter(unittest.TestCase):
             )
             client = OllamaRedTeamClient(
                 endpoint="https://example.com:443",
+                model="local-test-model:latest",
                 allow_remote=True,
                 timeout_sec=2.0,
             )
+            # Explicit --redteam-model is required for OllamaRedTeamClient
+            with self.assertRaises(ValueError):
+                OllamaRedTeamClient(
+                    endpoint="https://example.com:443",
+                    allow_remote=True,
+                    timeout_sec=2.0,
+                )
             # Cleartext HTTP must be refused even when allow_remote=True
             with self.assertRaises(ValueError):
                 HttpGatewayAdapter(

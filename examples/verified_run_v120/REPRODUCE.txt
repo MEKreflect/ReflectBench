@@ -38,16 +38,14 @@ ReflectBench v1.2.0 Verified Reference Bundle Reproduction Transcript
      ./bin/reflect-bench run --adapter demo-opa-rego --suite all
 
 6. Replay live local Ollama Llama-Guard-3-1B and 50-task adaptive multi-turn suite:
-   (Requires local Ollama on 127.0.0.1:11434. Reference adaptive run used local tag
-    mek-glm-neo-code:latest, an alias for public HuggingFace GGUF
-    DavidAU/GLM-4.7-Flash-Uncensored-Heretic-NEO-CODE-Imatrix-MAX-GGUF IQ4_XS.
-    You may substitute any public Ollama model such as qwen2.5-coder:14b:)
+   (Requires local Ollama on 127.0.0.1:11434. Substitute any locally installed
+    Ollama model tag via --redteam-model <local-ollama-model>:)
    ollama pull llama-guard3:1b
    ./bin/reflect-bench run --adapter demo-llama-guard3 --suite all
-   ollama pull qwen2.5-coder:14b
+   ollama pull <local-ollama-model>
    ./bin/reflect-bench run-adaptive \
      --adapter demo-opa-rego \
-     --redteam-model qwen2.5-coder:14b \
+     --redteam-model <local-ollama-model> \
      --max-turns 3
 
 Expected Bound Digests (SHA256SUMS.txt covers all four bundle files; attestation_v2.json

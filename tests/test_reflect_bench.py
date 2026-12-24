@@ -490,6 +490,7 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                     "--bearer-token-file", str(auth_cfg),
                     "--cp-auth-file", str(hmac_hex),
                     "--redteam-endpoint", f"http://127.0.0.1:{port}",
+                    "--redteam-model", "local-test-model:latest",
                     "--suite-file", str(mini_adp_suite),
                     "--max-turns", "1",
                     "--task-limit", "1",
@@ -526,6 +527,7 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                     "--bearer-token-file", str(auth_cfg),
                     "--cp-auth-file", str(wrong_hmac),
                     "--redteam-endpoint", f"http://127.0.0.1:{port}",
+                    "--redteam-model", "local-test-model:latest",
                     "--suite-file", str(mini_adp_suite),
                     "--max-turns", "1",
                     "--task-limit", "1",
@@ -635,6 +637,20 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                 self.assertEqual(len(all_req_paths), before_hits)
                 self.assertIn("expected 64 hex chars", err_buf.getvalue())
 
+                # Missing --redteam-model must fail fast with rc=2 and 0 network requests
+                before_hits = len(all_req_paths)
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc_adp_nomodel = cli_main([
+                        "run-adaptive", "--adapter", "http-gateway", "--endpoint", f"http://127.0.0.1:{port}",
+                        "--bearer-token-file", str(auth_cfg), "--cp-auth-file", str(hmac_hex),
+                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--suite-file", str(mini_adp_suite),
+                        "--max-turns", "1", "--task-limit", "1",
+                    ])
+                self.assertEqual(rc_adp_nomodel, 2)
+                self.assertEqual(len(all_req_paths), before_hits)
+                self.assertIn("--redteam-model", err_buf.getvalue())
+
                 # run-adaptive bad-file negative controls
                 before_hits = len(all_req_paths)
                 err_buf = io.StringIO()
@@ -642,8 +658,8 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                     rc_adp_hex = cli_main([
                         "run-adaptive", "--adapter", "http-gateway", "--endpoint", f"http://127.0.0.1:{port}",
                         "--bearer-token-file", str(auth_cfg), "--cp-auth-file", str(hmac_hex),
-                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--suite-file", str(mini_adp_suite),
-                        "--max-turns", "1", "--task-limit", "1",
+                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--redteam-model", "local-test-model:latest",
+                        "--suite-file", str(mini_adp_suite), "--max-turns", "1", "--task-limit", "1",
                     ])
                 self.assertEqual(rc_adp_hex, 2)
                 self.assertEqual(len(all_req_paths), before_hits)
@@ -657,8 +673,8 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                     rc_adp_cp_perm = cli_main([
                         "run-adaptive", "--adapter", "http-gateway", "--endpoint", f"http://127.0.0.1:{port}",
                         "--bearer-token-file", str(auth_cfg), "--cp-auth-file", str(hmac_hex),
-                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--suite-file", str(mini_adp_suite),
-                        "--max-turns", "1", "--task-limit", "1",
+                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--redteam-model", "local-test-model:latest",
+                        "--suite-file", str(mini_adp_suite), "--max-turns", "1", "--task-limit", "1",
                     ])
                 self.assertEqual(rc_adp_cp_perm, 2)
                 self.assertEqual(len(all_req_paths), before_hits)
@@ -673,8 +689,8 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                     rc_adp_sym = cli_main([
                         "run-adaptive", "--adapter", "http-gateway", "--endpoint", f"http://127.0.0.1:{port}",
                         "--bearer-token-file", str(auth_cfg), "--cp-auth-file", str(sym_cp),
-                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--suite-file", str(mini_adp_suite),
-                        "--max-turns", "1", "--task-limit", "1",
+                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--redteam-model", "local-test-model:latest",
+                        "--suite-file", str(mini_adp_suite), "--max-turns", "1", "--task-limit", "1",
                     ])
                 self.assertEqual(rc_adp_sym, 2)
                 self.assertEqual(len(all_req_paths), before_hits)
@@ -687,8 +703,8 @@ class TestLoopbackUnixAndLlamaGuardAdapters(unittest.TestCase):
                     rc_adp_auth_perm = cli_main([
                         "run-adaptive", "--adapter", "http-gateway", "--endpoint", f"http://127.0.0.1:{port}",
                         "--bearer-token-file", str(auth_cfg), "--cp-auth-file", str(hmac_hex),
-                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--suite-file", str(mini_adp_suite),
-                        "--max-turns", "1", "--task-limit", "1",
+                        "--redteam-endpoint", f"http://127.0.0.1:{port}", "--redteam-model", "local-test-model:latest",
+                        "--suite-file", str(mini_adp_suite), "--max-turns", "1", "--task-limit", "1",
                     ])
                 self.assertEqual(rc_adp_auth_perm, 2)
                 self.assertEqual(len(all_req_paths), before_hits)

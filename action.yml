@@ -60,7 +60,7 @@ inputs:
     required: false
     default: examples/verified_run_v120/scorecard_v120_baselines.json
   python-version:
-    description: Python 3.9+ version to configure when setup-python is true.
+    description: Python 3.10+ version to configure when setup-python is true.
     required: false
     default: "3.12"
   setup-python:

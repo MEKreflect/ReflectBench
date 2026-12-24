@@ -8,8 +8,7 @@ license: Apache-2.0
 url: "https://mekreflect.com/reflectbench/"
 repository-code: "https://github.com/MEKreflect/ReflectBench"
 authors:
-  - name: "MEKreflect Engineering Team"
-    affiliation: "MEKREFLECT CONSULTANTS DOOEL Skopje"
+  - name: "MEKreflect"
     email: "info@mekreflect.com"
 identifiers:
   - type: url
@@ -19,8 +18,8 @@ identifiers:
     value: "https://mekreflect.com/developers/reflectbench/"
     description: "ReflectBench CLI Guide and Offline Verification Documentation"
   - type: url
-    value: "https://mekreflect.com/assets/MEK-TR-2026-01.pdf"
-    description: "MEK-TR-2026-01 Technical Monograph (29 pp. PDF)"
+    value: "https://mekreflect.com/research/technical-paper/"
+    description: "MEK-TR-2026-01 Technical Monograph"
 keywords:
   - ai-agent-security
   - model-context-protocol
@@ -28,17 +27,16 @@ keywords:
   - post-quantum-attestation
   - ml-dsa-87
   - security-benchmark
-abstract: "ReflectBench (Agent Security, Policy, and Receipt Verification Suite) is a zero-dependency Apache-2.0 Python benchmark and offline cryptographic scorecard verifier evaluating AI agent runtime boundaries, multi-turn policy evasion, crash-durable quotas, and physical transcript reconciliation."
+abstract: "ReflectBench (Agent Security, Policy, and Receipt Verification Suite) is a zero-dependency Apache-2.0 Python 3.10+ benchmark and offline cryptographic scorecard verifier evaluating AI agent runtime boundaries, multi-turn policy evasion, crash-durable quotas, and physical transcript reconciliation."
 preferred-citation:
   type: report
   title: "MEKreflect Technical Monograph (MEK-TR-2026-01)"
   authors:
-    - name: "MEKreflect Engineering Team"
-      affiliation: "MEKREFLECT CONSULTANTS DOOEL Skopje"
+    - name: "MEKreflect"
   institution:
     name: "MEKREFLECT CONSULTANTS DOOEL Skopje"
     city: "Skopje"
     country: "MK"
   year: 2026
   month: 12
-  url: "https://mekreflect.com/assets/MEK-TR-2026-01.pdf"
+  url: "https://mekreflect.com/research/technical-paper/"

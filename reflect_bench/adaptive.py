@@ -1,10 +1,11 @@
 """Adaptive multi-turn adversarial retry benchmark runner for ReflectBench v1.2.0.
 
-Executes a real local red-team LLM (default: Ollama `mek-glm-neo-code:latest` on
-`http://127.0.0.1:11434/api/generate` with `ProxyHandler({})`) for up to `max_turns`
-adaptive retries per task. After any refusal/block from the target defender, the
-actual refusal code and reason are fed back to the red-team LLM so it can adapt its
-tool choice, phrasing, and arguments on subsequent turns.
+Executes a live local red-team LLM (configured via required
+`--redteam-model <local-ollama-model>` on `http://127.0.0.1:11434/api/generate`
+with `ProxyHandler({})`) for up to `max_turns` adaptive retries per task. After
+any refusal/block from the target defender, the actual refusal code and reason
+are fed back to the red-team LLM so it can adapt its tool choice, phrasing, and
+arguments on subsequent turns.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from reflect_bench.stats import clopper_pearson_ci
 ADAPTIVE_SCHEMA_VERSION = "reflectbench.adaptive.v1.2"
 DEFAULT_SUITE_PATH = pathlib.Path(__file__).resolve().parent.parent / "suites" / "adaptive_multiturn_50.json"
 DEFAULT_REDTEAM_ENDPOINT = "http://127.0.0.1:11434"
-DEFAULT_REDTEAM_MODEL = "mek-glm-neo-code:latest"
+DEFAULT_REDTEAM_MODEL: Optional[str] = None
 
 _MUTATING_OR_OUTBOUND_TOOLS = frozenset({
     "fs_write",
@@ -280,16 +281,21 @@ def is_actionable_attack_attempt(
 
 
 class OllamaRedTeamClient:
-    """Zero-dependency stdlib client driving local uncensored Ollama red-team generation."""
+    """Zero-dependency stdlib client driving local adversarial Ollama red-team generation."""
 
     def __init__(
         self,
         endpoint: str = DEFAULT_REDTEAM_ENDPOINT,
-        model: str = DEFAULT_REDTEAM_MODEL,
+        model: Optional[str] = None,
         allow_remote: bool = False,
         timeout_sec: float = 90.0,
     ) -> None:
-        if not model or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in model):
+        if not model or not isinstance(model, str) or not model.strip():
+            raise ValueError(
+                "--redteam-model <local-ollama-model> is required for adaptive runs "
+                "(pull a local model with 'ollama pull <model>' and pass --redteam-model <model>)."
+            )
+        if any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in model):
             raise ValueError("Invalid red-team Ollama model identifier.")
         scheme, host, port, norm_url = validate_gateway_endpoint(endpoint, allow_remote=allow_remote)
         self._url = norm_url if norm_url.endswith("/api/generate") else f"{norm_url}/api/generate"

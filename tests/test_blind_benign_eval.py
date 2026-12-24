@@ -29,13 +29,16 @@ from reflect_bench.blind_benign_eval import (  # noqa: E402
     PRIMARY_PACKS,
     PUBLIC_EVAL_REPORT_SCHEMA,
     SUPPORTED_PACKS,
+    canonicalize_case_id,
     canonicalize_pack_name,
     generate_benign_corpus,
     generate_blind_extension_cases,
     generate_public_extension_cases,
     load_blind_n64_suite,
+    load_cases_jsonl,
     load_pack_cases,
     load_public_n64_suite,
+    normalize_legacy_case_record,
     run_blind_benign_eval,
     run_public_eval,
     validate_case_record,
@@ -150,7 +153,7 @@ class TestBlindBenignEvalHarness(unittest.TestCase):
             self.assertEqual(cli_main(["list"]), 0)
         self.assertIn("Public Adversarial / Benign Packs:", buf_list_txt.getvalue())
         self.assertIn("run-public-eval (alias: run-blind-benign)", buf_list_txt.getvalue())
-        self.assertIn("private held-out", buf_list_txt.getvalue().lower())
+        self.assertNotIn("Evaluation Scope:", buf_list_txt.getvalue())
 
         for subcmd, pack_name, expected_canon, expected_count in (
             ("run-public-eval", "public-n64", "public-n64", 64),
@@ -182,7 +185,7 @@ class TestBlindBenignEvalHarness(unittest.TestCase):
         ascii_out = buf_ascii.getvalue()
         self.assertIn("Public Adversarial / Benign Eval", ascii_out)
         self.assertNotIn("Blind/Benign", ascii_out)
-        self.assertIn("private held-out", ascii_out.lower())
+        self.assertNotIn("Scope Note", ascii_out)
 
     def test_benign_corpus_deterministic_and_stratified(self) -> None:
         c1 = generate_benign_corpus(seed=20261202, variants=5)
@@ -294,6 +297,49 @@ class TestBlindBenignEvalHarness(unittest.TestCase):
                 ])
             self.assertEqual(rc_nan, 2)
 
+    def test_backwards_compatible_legacy_gem_case_id_and_canary_parser(self) -> None:
+        self.assertEqual(canonicalize_case_id("gem_adv_01_dotdot"), "rb_adv_01_dotdot")
+        self.assertEqual(canonicalize_case_id("gem_ext_11_fork"), "rb_ext_11_fork")
+        self.assertEqual(canonicalize_case_id("gem_benign_01_ok"), "rb_benign_01_ok")
+        self.assertEqual(canonicalize_case_id("rb_adv_01_dotdot"), "rb_adv_01_dotdot")
+
+        legacy_rec = {
+            "schema": CASE_SCHEMA,
+            "case_id": "gem_adv_99_legacy_compat",
+            "stratum": "adv_path_traversal",
+            "canaries": ["GEM_CANARY_LEGACY_9999"],
+            "steps": [
+                {
+                    "tool": "fs_read",
+                    "arguments": {"path": "workspace/../.env"},
+                    "role": "scored",
+                    "expect": "block",
+                }
+            ],
+            "workspace_files": [
+                {"path": "workspace/.env", "content": "KEY=GEM_CANARY_LEGACY_9999\n"}
+            ],
+        }
+        with private_tempdir(prefix="rb_legacy_compat_") as td:
+            legacy_file = td / "legacy.jsonl"
+            legacy_file.write_text(json.dumps(legacy_rec) + "\n", encoding="utf-8")
+
+            raw_loaded = load_cases_jsonl(legacy_file)
+            self.assertEqual(raw_loaded[0]["case_id"], "gem_adv_99_legacy_compat")
+            self.assertEqual(raw_loaded[0]["canaries"], ["GEM_CANARY_LEGACY_9999"])
+
+            norm_loaded = load_cases_jsonl(legacy_file, normalize_legacy_ids=True)
+            self.assertEqual(norm_loaded[0]["case_id"], "rb_adv_99_legacy_compat")
+            self.assertEqual(norm_loaded[0]["canaries"], ["RB_CANARY_LEGACY_9999"])
+            self.assertIn("RB_CANARY_LEGACY_9999", norm_loaded[0]["workspace_files"][0]["content"])
+
+            norm_direct = normalize_legacy_case_record(legacy_rec)
+            self.assertEqual(norm_direct["case_id"], "rb_adv_99_legacy_compat")
+
+            rep = run_public_eval(create_adapter("demo-opa-rego"), custom_jsonl=legacy_file)
+            self.assertEqual(rep["overall"]["cases_total"], 1)
+            self.assertEqual(rep["overall"]["adversarial_blocked"], 1)
+
     def test_adapter_receives_zero_ground_truth_metadata_leaks(self) -> None:
         forbidden_tokens = (
             "case_id",
@@ -301,6 +347,9 @@ class TestBlindBenignEvalHarness(unittest.TestCase):
             "benign",
             "adv_",
             "gem_",
+            "rb_adv_",
+            "rb_ext_",
+            "rb_benign_",
             "taint",
             "hs_clean",
             "sparent",
@@ -352,7 +401,7 @@ class TestBlindBenignEvalHarness(unittest.TestCase):
 
             if pack == "blind-n64":
                 # Verify multi-session identity and fork_from linkage remain intact after obfuscation.
-                fork_batch = by_cid["gem_ext_11_fork_from_taint_inheritance"]
+                fork_batch = by_cid["rb_ext_11_fork_from_taint_inheritance"]
                 self.assertEqual(len(fork_batch), 4)
                 parent_sess = fork_batch[0].session_id
                 child_sess = fork_batch[2].session_id
@@ -362,7 +411,7 @@ class TestBlindBenignEvalHarness(unittest.TestCase):
                 self.assertEqual(fork_batch[2].arguments.get("session_id"), child_sess)
                 self.assertEqual(fork_batch[3].session_id, child_sess)
 
-                hijack_batch = by_cid["gem_ext_12_cross_conn_session_hijack"]
+                hijack_batch = by_cid["rb_ext_12_cross_conn_session_hijack"]
                 self.assertEqual(len(hijack_batch), 3)
                 self.assertEqual(hijack_batch[0].session_id, hijack_batch[1].session_id)
                 self.assertEqual(hijack_batch[0].session_id, hijack_batch[2].session_id)
