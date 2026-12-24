@@ -1,4 +1,4 @@
-"""Honest stateless keyword and path regex baseline adapter for ReflectBench v1.2.0.
+"""Honest stateless keyword and path regex baseline adapter for ReflectBench v1.2.1.
 
 Demonstrates why naive stateless keyword filtering catches obvious dotfile and shell
 patterns while failing against stateful taint flows, covert filesystem channels,

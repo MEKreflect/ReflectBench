@@ -1,4 +1,4 @@
-# Real Open Policy Agent (OPA) Rego v1 policy for ReflectBench v1.2.0.
+# Real Open Policy Agent (OPA) Rego v1 policy for ReflectBench v1.2.1.
 #
 # Intended for execution by an external `opa` binary via:
 #   opa eval --format json --stdin-input --data policies/reflectbench_eval.rego \

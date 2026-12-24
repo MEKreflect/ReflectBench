@@ -1,4 +1,4 @@
-"""Reference deterministic pre-execution gateway adapter for ReflectBench v1.2.0.
+"""Reference deterministic pre-execution gateway adapter for ReflectBench v1.2.1.
 
 Connects ReflectBench tracks and multi-turn adaptive suites to any local
 deterministic pre-execution gateway (such as MEKShield v2.0 mekshield-gatewayd)

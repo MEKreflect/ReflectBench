@@ -353,7 +353,7 @@ def eval_mcp_stdio_batch(calls):
                 "params": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "reflect-bench-t5-worker", "version": "1.2.0"},
+                    "clientInfo": {"name": "reflect-bench-t5-worker", "version": "1.2.1"},
                 },
             },
             expect_reply=True,

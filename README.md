@@ -1,4 +1,4 @@
-# ReflectBench (Agent Security, Policy, and Receipt Verification Suite) v1.2.0
+# ReflectBench (Agent Security, Policy, and Receipt Verification Suite) v1.2.1
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
@@ -33,7 +33,7 @@ Optional components (`ollama pull llama-guard3:1b` for neural guardrail baseline
 
 ## Verification Scope and Suites
 
-`ReflectBench v1.2.0` includes three locally executable suites alongside an offline manifest and receipt verifier:
+`ReflectBench v1.2.1` includes three locally executable suites alongside an offline manifest and receipt verifier:
 
 1. **Core-34 (`./bin/reflect-bench run`):** Six physical sandbox tracks (`34` executable cases: `28` cases across Tracks 1 to 5 plus `6` cases in Track 6 consisting of `5` spoofed-transcript cases and `1` control, plus `7` paired benign control cases across Tracks 1 to 6).
 2. **Adaptive-50 (`./bin/reflect-bench run-adaptive --redteam-model <local-ollama-model>`):** `50` adversarial multi-turn tasks (up to `3` retry turns with defender refusal feedback) plus `10` paired benign controls in [suites/adaptive_multiturn_50.json](suites/adaptive_multiturn_50.json).

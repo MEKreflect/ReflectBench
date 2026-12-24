@@ -1,4 +1,4 @@
-"""Command-line interface for ReflectBench v1.2.0."""
+"""Command-line interface for ReflectBench v1.2.1."""
 
 from __future__ import annotations
 

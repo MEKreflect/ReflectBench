@@ -1,4 +1,4 @@
-"""Real external Open Policy Agent (`opa eval`) CLI adapter for ReflectBench v1.2.0.
+"""Real external Open Policy Agent (`opa eval`) CLI adapter for ReflectBench v1.2.1.
 
 Unlike ``adapters/demo_opa_rego.py`` (which is a zero-dependency simulated
 stateless Rego-style Python baseline), this adapter invokes an actual external

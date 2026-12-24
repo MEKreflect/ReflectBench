@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ReflectBench v1.2.0 CLI entrypoint (Python 3 stdlib only, zero bytecode)."""
+"""ReflectBench v1.2.1 CLI entrypoint (Python 3 stdlib only, zero bytecode)."""
 
 from __future__ import annotations
 

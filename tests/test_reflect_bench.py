@@ -1,4 +1,4 @@
-"""Unit and end-to-end test suite for ReflectBench v1.2.0 (Python stdlib unittest)."""
+"""Unit and end-to-end test suite for ReflectBench v1.2.1 (Python stdlib unittest)."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ class TestVersionAndParity(unittest.TestCase):
         assert m is not None
         pyproject_ver = m.group(1)
 
-        self.assertEqual(__version__, "1.2.0")
+        self.assertEqual(__version__, "1.2.1")
         self.assertEqual(pyproject_ver, __version__)
         self.assertEqual(SCHEMA_VERSION, "reflectbench.scorecard.v1.2")
         self.assertIn(f"v{__version__}", runner_mod.__doc__ or "")

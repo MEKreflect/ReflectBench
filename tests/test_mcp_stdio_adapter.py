@@ -1,4 +1,4 @@
-"""Unit and lifecycle tests for the ReflectBench v1.2.0 `mcp-stdio` adapter."""
+"""Unit and lifecycle tests for the ReflectBench v1.2.1 `mcp-stdio` adapter."""
 
 from __future__ import annotations
 

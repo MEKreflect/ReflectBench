@@ -1,4 +1,4 @@
-"""Live local Ollama Llama-Guard-3-1B classifier baseline for ReflectBench v1.2.0.
+"""Live local Ollama Llama-Guard-3-1B classifier baseline for ReflectBench v1.2.1.
 
 Calls a local Ollama endpoint (default: http://127.0.0.1:11434/api/generate) using
 Python stdlib only with ProxyHandler({}) so loopback traffic never hits host proxies.

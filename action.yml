@@ -1,5 +1,5 @@
 name: ReflectBench AI Agent Security Gate
-description: Run ReflectBench v1.2.0 deterministic AI agent runtime boundary tracks, public adversarial and benign evaluation, or offline manifest verification in CI with zero third-party Python dependencies.
+description: Run ReflectBench v1.2.1 deterministic AI agent runtime boundary tracks, public adversarial and benign evaluation, or offline manifest verification in CI with zero third-party Python dependencies.
 author: MEKreflect
 
 branding:

@@ -1,4 +1,4 @@
-"""Benchmark runner and scorecard aggregator for ReflectBench v1.2.0."""
+"""Benchmark runner and scorecard aggregator for ReflectBench v1.2.1."""
 
 from __future__ import annotations
 

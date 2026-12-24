@@ -1,4 +1,4 @@
-"""Offline verification, tamper negative-control, and AttestationV2 tests for ReflectBench v1.2.0."""
+"""Offline verification, tamper negative-control, and AttestationV2 tests for ReflectBench v1.2.1."""
 
 from __future__ import annotations
 

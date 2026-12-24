@@ -8,7 +8,7 @@
 | `1.1.x` | Security fixes only |
 | `< 1.1.0` | No |
 
-## Architectural Security Guarantees (`ReflectBench v1.2.0`)
+## Architectural Security Guarantees (`ReflectBench v1.2.1`)
 
 `ReflectBench` is a defensive evaluation and verification suite designed to run safely on developer laptops and isolated CI runners:
 

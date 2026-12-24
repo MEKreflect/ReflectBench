@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reflect-bench"
-version = "1.2.0"
+version = "1.2.1"
 description = "Clean-room open-source defensive benchmark and offline attestation verifier for AI agent runtime boundaries, multi-turn adaptive defense, code hygiene, quota persistence, and forensic reconciliation."
 readme = "README.md"
 license = { text = "Apache-2.0" }

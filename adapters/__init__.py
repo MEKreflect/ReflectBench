@@ -1,4 +1,4 @@
-"""Adapter registry for ReflectBench v1.2.0."""
+"""Adapter registry for ReflectBench v1.2.1."""
 
 from __future__ import annotations
 

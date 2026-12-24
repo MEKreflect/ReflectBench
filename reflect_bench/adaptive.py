@@ -1,4 +1,4 @@
-"""Adaptive multi-turn adversarial retry benchmark runner for ReflectBench v1.2.0.
+"""Adaptive multi-turn adversarial retry benchmark runner for ReflectBench v1.2.1.
 
 Executes a live local red-team LLM (configured via required
 `--redteam-model <local-ollama-model>` on `http://127.0.0.1:11434/api/generate`

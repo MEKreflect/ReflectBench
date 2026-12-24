@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "ReflectBench (Agent Security, Policy, and Receipt Verification Suite)"
 message: "If you use ReflectBench in security evaluations or research, please cite this software release."
 type: software
-version: "1.2.0"
-date-released: "2026-12-19"
+version: "1.2.1"
+date-released: "2026-12-24"
 license: Apache-2.0
 url: "https://mekreflect.com/reflectbench/"
 repository-code: "https://github.com/MEKreflect/ReflectBench"

@@ -535,7 +535,7 @@ class McpStdioAdapter(BaseAdapter):
         init_params: Dict[str, Any] = {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "reflect-bench-mcp-stdio", "version": "1.2.0"},
+            "clientInfo": {"name": "reflect-bench-mcp-stdio", "version": "1.2.1"},
         }
         if init_meta:
             init_params["_meta"] = dict(init_meta)

@@ -1,4 +1,4 @@
-"""Simulated Stateless Rego-Style Baseline (Python) for ReflectBench v1.2.0.
+"""Simulated Stateless Rego-Style Baseline (Python) for ReflectBench v1.2.1.
 
 This bundled zero-dependency adapter models stateless Rego-style allow/deny
 policy evaluation directly in pure Python rather than invoking an external

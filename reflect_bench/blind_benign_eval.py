@@ -1,4 +1,4 @@
-"""Deterministic public adversarial pack + benign false-block evaluation harness for ReflectBench v1.2.0.
+"""Deterministic public adversarial pack + benign false-block evaluation harness for ReflectBench v1.2.1.
 
 Provides deterministic `mekshield.eval.case.v1` public evaluation suites and runners:
   - `suites/public_adversarial_n64_v2.jsonl` (legacy alias `suites/blind_adversarial_n64_v2.jsonl`):

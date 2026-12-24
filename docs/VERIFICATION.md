@@ -1,6 +1,6 @@
 # Independent Verification Architecture (3-Tier Model)
 
-`ReflectBench v1.2.0` verifies benchmark scorecards, release archives, and post-quantum execution receipts through three layered, independently auditable verification tiers. Every tier runs locally inside the auditor's own shell against pinned, inspectable tooling with zero vendor-hosted browser widgets.
+`ReflectBench v1.2.1` verifies benchmark scorecards, release archives, and post-quantum execution receipts through three layered, independently auditable verification tiers. Every tier runs locally inside the auditor's own shell against pinned, inspectable tooling with zero vendor-hosted browser widgets.
 
 ## Tier 1A: Zero-External-Binary Manifest and Scorecard Verification
 
@@ -88,28 +88,28 @@ Release archives built by [.github/workflows/ci-slsa-openssf.yml](../.github/wor
 
 ```bash
 # Step 1: Download the tagged release tarball, checksum, Sigstore bundle, and provenance bundle
-gh release download v1.2.0 \
+gh release download v1.2.1 \
   --repo "MEKreflect/ReflectBench" \
   --dir dist \
-  --pattern "reflect-bench-1.2.0.tar.gz*"
+  --pattern "reflect-bench-1.2.1.tar.gz*"
 
 # Step 2: Verify SHA-256 archive checksum (Linux: sha256sum -c | macOS: shasum -a 256 -c)
-(cd dist && sha256sum -c reflect-bench-1.2.0.tar.gz.sha256)
+(cd dist && sha256sum -c reflect-bench-1.2.1.tar.gz.sha256)
 
 # Step 3: Verify GitHub Native Build Provenance (SLSA Build Level 2, exact workflow & OIDC issuer)
-gh attestation verify dist/reflect-bench-1.2.0.tar.gz \
+gh attestation verify dist/reflect-bench-1.2.1.tar.gz \
   --repo "MEKreflect/ReflectBench" \
   --signer-workflow "MEKreflect/ReflectBench/.github/workflows/ci-slsa-openssf.yml" \
-  --source-ref "refs/tags/v1.2.0" \
+  --source-ref "refs/tags/v1.2.1" \
   --cert-oidc-issuer "https://token.actions.githubusercontent.com" \
   --deny-self-hosted-runners \
   --predicate-type "https://slsa.dev/provenance/v1" \
   --format json
 
 # Step 4: Cross-verify keyless Sigstore Cosign bundle against Rekor transparency log
-cosign verify-blob dist/reflect-bench-1.2.0.tar.gz \
-  --bundle dist/reflect-bench-1.2.0.tar.gz.sigstore.json \
-  --certificate-identity-regexp "^https://github\\.com/MEKreflect/ReflectBench/\\.github/workflows/ci-slsa-openssf\\.yml@refs/tags/v1\\.2\\.0$" \
+cosign verify-blob dist/reflect-bench-1.2.1.tar.gz \
+  --bundle dist/reflect-bench-1.2.1.tar.gz.sigstore.json \
+  --certificate-identity-regexp "^https://github\\.com/MEKreflect/ReflectBench/\\.github/workflows/ci-slsa-openssf\\.yml@refs/tags/v1\\.2\\.1$" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
 ```
 
@@ -120,17 +120,17 @@ Store downloaded attestation bundles in a dedicated `attest/` directory separate
 ```bash
 # On an internet-connected staging host:
 mkdir -p attest
-(cd attest && gh attestation download ../dist/reflect-bench-1.2.0.tar.gz --repo "MEKreflect/ReflectBench")
+(cd attest && gh attestation download ../dist/reflect-bench-1.2.1.tar.gz --repo "MEKreflect/ReflectBench")
 gh attestation trusted-root > trusted_root.jsonl
 
 # Transfer dist/, attest/, and trusted_root.jsonl to the air-gapped host, then verify offline:
 ATTEST_BUNDLE=$(ls attest/*.jsonl | head -n 1)
-gh attestation verify dist/reflect-bench-1.2.0.tar.gz \
+gh attestation verify dist/reflect-bench-1.2.1.tar.gz \
   --bundle "${ATTEST_BUNDLE}" \
   --custom-trusted-root trusted_root.jsonl \
   --repo "MEKreflect/ReflectBench" \
   --signer-workflow "MEKreflect/ReflectBench/.github/workflows/ci-slsa-openssf.yml" \
-  --source-ref "refs/tags/v1.2.0" \
+  --source-ref "refs/tags/v1.2.1" \
   --cert-oidc-issuer "https://token.actions.githubusercontent.com" \
   --deny-self-hosted-runners \
   --predicate-type "https://slsa.dev/provenance/v1"
